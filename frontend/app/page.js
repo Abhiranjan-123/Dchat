@@ -6,7 +6,6 @@ import AuthPage from "./components/AuthPage";
 import ProfileSettingsModal from "./components/ProfileSettingsModal";
 import FriendsModal from "./components/FriendsModal";
 import ChatWorkspace from "./components/ChatWorkspace";
-import { API_BASE_URL } from "./config/api";
 import {
   Palette,
   Users,
@@ -21,7 +20,10 @@ import {
   Loader2,
 } from "lucide-react";
 
-const FRIENDS_API = `${API_BASE_URL}/friends`;
+const API_BASE =
+  (process.env.NEXT_PUBLIC_API_URL || "").replace(/\/+$/, "") ||
+  "https://your-render-backend.onrender.com/api";
+const FRIENDS_API = `${API_BASE}/friends`;
 const SESSION_KEY = "dchat_device_session_v1";
 
 export default function HomePage() {
@@ -70,7 +72,6 @@ export default function HomePage() {
     }
   }, []);
 
-  // Restore session on same phone/tab reload; prompt login on new phone/device
   useEffect(() => {
     try {
       const saved = sessionStorage.getItem(SESSION_KEY);
@@ -84,26 +85,6 @@ export default function HomePage() {
     }
   }, []);
 
-  // Expire session when navigating away from the link or closing/leaving the page
-  useEffect(() => {
-    const handleLeaveLink = () => {
-      try {
-        sessionStorage.removeItem(SESSION_KEY);
-        localStorage.removeItem("dchat_user");
-      } catch {
-        // ignore storage errors on unload
-      }
-    };
-
-    window.addEventListener("pagehide", handleLeaveLink);
-    window.addEventListener("beforeunload", handleLeaveLink);
-
-    return () => {
-      window.removeEventListener("pagehide", handleLeaveLink);
-      window.removeEventListener("beforeunload", handleLeaveLink);
-    };
-  }, []);
-
   const refreshSocialData = useCallback(async () => {
     if (!user?.id) return;
     try {
@@ -114,7 +95,7 @@ export default function HomePage() {
       setFriends(friendsRes.data.friends || []);
       setRequests(reqRes.data.requests || []);
     } catch {
-      // ignore transient network errors
+      // ignore transient error
     }
   }, [user?.id]);
 
