@@ -6,6 +6,7 @@ import AuthPage from "./components/AuthPage";
 import ProfileSettingsModal from "./components/ProfileSettingsModal";
 import FriendsModal from "./components/FriendsModal";
 import ChatWorkspace from "./components/ChatWorkspace";
+import { API_BASE_URL } from "./config/api";
 import {
   Palette,
   Users,
@@ -18,12 +19,11 @@ import {
   Check,
   X,
   Loader2,
+  Settings,
+  ChevronDown,
 } from "lucide-react";
 
-const API_BASE =
-  (process.env.NEXT_PUBLIC_API_URL || "").replace(/\/+$/, "") ||
-  "https://your-render-backend.onrender.com/api";
-const FRIENDS_API = `${API_BASE}/friends`;
+const FRIENDS_API = `${API_BASE_URL}/friends`;
 const SESSION_KEY = "dchat_device_session_v1";
 
 export default function HomePage() {
@@ -33,6 +33,7 @@ export default function HomePage() {
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [showFriendsModal, setShowFriendsModal] = useState(false);
   const [showNotifDropdown, setShowNotifDropdown] = useState(false);
+  const [showProfileMenu, setShowProfileMenu] = useState(false);
 
   const [friends, setFriends] = useState([]);
   const [requests, setRequests] = useState([]);
@@ -46,6 +47,7 @@ export default function HomePage() {
 
   const searchBoxRef = useRef(null);
   const notifBoxRef = useRef(null);
+  const profileBoxRef = useRef(null);
 
   const clearSession = useCallback(() => {
     setUser(null);
@@ -54,6 +56,7 @@ export default function HomePage() {
     setShowProfileModal(false);
     setShowFriendsModal(false);
     setShowNotifDropdown(false);
+    setShowProfileMenu(false);
     if (typeof window !== "undefined") {
       sessionStorage.removeItem(SESSION_KEY);
       localStorage.removeItem("dchat_user");
@@ -95,7 +98,7 @@ export default function HomePage() {
       setFriends(friendsRes.data.friends || []);
       setRequests(reqRes.data.requests || []);
     } catch {
-      // ignore transient error
+      // transient network error ignored
     }
   }, [user?.id]);
 
@@ -105,7 +108,7 @@ export default function HomePage() {
 
     const interval = setInterval(() => {
       refreshSocialData();
-    }, 3000);
+    }, 3500);
 
     return () => clearInterval(interval);
   }, [refreshSocialData, user?.id]);
@@ -117,6 +120,9 @@ export default function HomePage() {
       }
       if (notifBoxRef.current && !notifBoxRef.current.contains(e.target)) {
         setShowNotifDropdown(false);
+      }
+      if (profileBoxRef.current && !profileBoxRef.current.contains(e.target)) {
+        setShowProfileMenu(false);
       }
     };
     document.addEventListener("mousedown", handleClickOutside);
@@ -160,7 +166,9 @@ export default function HomePage() {
       setNavMessage(data.message);
       setNavResults((prev) =>
         prev.map((person) =>
-          person.id === targetId ? { ...person, relation: data.relation || "outgoing" } : person
+          person.id === targetId
+            ? { ...person, relation: data.relation || "outgoing" }
+            : person
         )
       );
       if (data.relation === "friends") {
@@ -188,9 +196,9 @@ export default function HomePage() {
 
   if (!hydrated) {
     return (
-      <div className="h-screen bg-slate-950 text-slate-300 flex items-center justify-center gap-2 text-sm">
-        <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
-        Loading session...
+      <div className="h-dvh bg-[#070b14] text-slate-300 flex items-center justify-center gap-2.5 text-sm tracking-wide">
+        <Loader2 className="w-5 h-5 animate-spin text-violet-400" />
+        <span>Loading Dchat...</span>
       </div>
     );
   }
@@ -200,15 +208,19 @@ export default function HomePage() {
   }
 
   return (
-    <div className="h-screen bg-slate-950 text-white flex flex-col overflow-hidden">
-      <header className="h-16 px-3 sm:px-6 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-2 sm:gap-4 shrink-0 relative z-30">
-        <div className="flex items-center gap-2 shrink-0">
-          <div className="p-2 bg-indigo-600 rounded-lg">
+    <div className="h-dvh bg-[#070b14] text-slate-100 flex flex-col overflow-hidden selection:bg-violet-500/30 selection:text-violet-100">
+      <header className="h-16 px-3 sm:px-6 bg-slate-900/80 backdrop-blur-xl border-b border-white/10 flex items-center justify-between gap-2 sm:gap-4 shrink-0 relative z-30">
+        {/* Brand */}
+        <div className="flex items-center gap-2.5 shrink-0">
+          <div className="p-2 bg-gradient-to-br from-violet-600 to-indigo-600 rounded-xl shadow-lg shadow-violet-600/20">
             <Palette className="w-5 h-5 text-white" />
           </div>
-          <span className="text-xl font-bold tracking-tight hidden sm:inline">Dchat</span>
+          <span className="text-lg sm:text-xl font-bold tracking-tight bg-gradient-to-r from-white to-slate-300 bg-clip-text text-transparent hidden sm:inline">
+            Dchat
+          </span>
         </div>
 
+        {/* Search Input */}
         <div ref={searchBoxRef} className="relative flex-1 max-w-md">
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -217,8 +229,8 @@ export default function HomePage() {
               value={navQuery}
               onFocus={() => navQuery.trim() && setNavSearchOpen(true)}
               onChange={(e) => setNavQuery(e.target.value)}
-              placeholder="Find users by name or @username..."
-              className="w-full pl-9 pr-8 py-2 bg-slate-800/90 border border-slate-700/80 focus:border-indigo-500 rounded-full text-xs sm:text-sm text-white placeholder-slate-400 focus:outline-none transition"
+              placeholder="Search people..."
+              className="w-full pl-9 pr-8 py-2 bg-slate-800/75 border border-white/10 focus:border-violet-400/70 rounded-full text-sm text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-500/20 transition"
             />
             {navQuery && (
               <button
@@ -227,6 +239,7 @@ export default function HomePage() {
                   setNavQuery("");
                   setNavSearchOpen(false);
                 }}
+                aria-label="Clear search"
                 className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
               >
                 <X className="w-4 h-4" />
@@ -235,17 +248,17 @@ export default function HomePage() {
           </div>
 
           {navSearchOpen && navQuery.trim() && (
-            <div className="absolute left-0 right-0 mt-2 bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl overflow-hidden z-50">
+            <div className="absolute left-0 right-0 mt-2 bg-slate-900/95 backdrop-blur-xl border border-white/10 rounded-2xl shadow-2xl overflow-hidden z-50">
               {navMessage && (
-                <div className="px-4 py-2 bg-indigo-500/10 border-b border-slate-800 text-xs text-indigo-300">
+                <div className="px-4 py-2 bg-violet-500/15 border-b border-white/10 text-xs text-violet-200">
                   {navMessage}
                 </div>
               )}
 
-              <div className="max-h-72 overflow-y-auto divide-y divide-slate-800/80">
+              <div className="max-h-72 overflow-y-auto divide-y divide-white/5">
                 {navSearching ? (
                   <div className="py-6 flex items-center justify-center gap-2 text-xs text-slate-400">
-                    <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
+                    <Loader2 className="w-4 h-4 animate-spin text-violet-400" />
                     Searching...
                   </div>
                 ) : navResults.length === 0 ? (
@@ -256,10 +269,10 @@ export default function HomePage() {
                   navResults.map((person) => (
                     <div
                       key={person.id}
-                      className="px-4 py-2.5 flex items-center justify-between gap-2 hover:bg-slate-800/50 transition"
+                      className="px-4 py-2.5 flex items-center justify-between gap-2 hover:bg-white/5 transition"
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
-                        <div className="w-9 h-9 rounded-full bg-indigo-600 overflow-hidden flex items-center justify-center text-xs font-bold uppercase shrink-0">
+                        <div className="w-9 h-9 rounded-full bg-gradient-to-br from-violet-600 to-indigo-600 overflow-hidden flex items-center justify-center text-xs font-bold uppercase shrink-0">
                           {person.profilePic ? (
                             <img
                               src={person.profilePic}
@@ -271,25 +284,25 @@ export default function HomePage() {
                           )}
                         </div>
                         <div className="min-w-0">
-                          <p className="text-xs sm:text-sm font-semibold text-white truncate">
+                          <p className="text-sm font-medium text-white truncate">
                             {person.name}
                           </p>
-                          <p className="text-[11px] text-indigo-400 truncate">
+                          <p className="text-xs text-violet-300/90 truncate">
                             @{person.username}
                           </p>
                         </div>
                       </div>
 
                       {person.relation === "blocked" ? (
-                        <span className="px-2.5 py-1 rounded-lg bg-rose-500/15 text-rose-300 text-[11px] font-semibold shrink-0">
+                        <span className="px-2.5 py-1 rounded-lg bg-rose-500/15 text-rose-300 text-xs font-medium shrink-0">
                           Blocked
                         </span>
                       ) : person.relation === "friends" ? (
-                        <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 text-[11px] font-semibold flex items-center gap-1 shrink-0">
+                        <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 text-xs font-medium flex items-center gap-1 shrink-0">
                           <UserCheck className="w-3.5 h-3.5" /> Friends
                         </span>
                       ) : person.relation === "outgoing" ? (
-                        <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-300 text-[11px] font-semibold flex items-center gap-1 shrink-0">
+                        <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-300 text-xs font-medium flex items-center gap-1 shrink-0">
                           <Clock className="w-3.5 h-3.5" /> Requested
                         </span>
                       ) : (
@@ -297,7 +310,7 @@ export default function HomePage() {
                           type="button"
                           disabled={actionId === person.id}
                           onClick={() => handleNavSendRequest(person.id)}
-                          className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer shrink-0"
+                          className="px-2.5 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-white text-xs font-medium flex items-center gap-1 transition cursor-pointer shrink-0"
                         >
                           {actionId === person.id ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -315,24 +328,26 @@ export default function HomePage() {
           )}
         </div>
 
+        {/* Right Actions: Friends, Notifications, Profile Menu (with Logout inside) */}
         <div className="flex items-center gap-2 sm:gap-3 shrink-0">
           <button
             type="button"
             onClick={() => setShowFriendsModal(true)}
-            title="View Friends"
-            className="px-2.5 sm:px-3 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700/70 rounded-full text-xs font-semibold text-slate-200 flex items-center gap-1.5 transition cursor-pointer"
+            title="Friends & Requests"
+            className="px-3 py-1.5 bg-slate-800/80 hover:bg-slate-700/80 border border-white/10 rounded-full text-xs sm:text-sm font-medium text-slate-200 flex items-center gap-1.5 transition cursor-pointer"
           >
-            <Users className="w-4 h-4 text-indigo-400" />
+            <Users className="w-4 h-4 text-violet-400" />
             <span>{friends.length}</span>
             <span className="hidden md:inline text-slate-400">Friends</span>
           </button>
 
+          {/* Notifications */}
           <div ref={notifBoxRef} className="relative">
             <button
               type="button"
               onClick={() => setShowNotifDropdown((prev) => !prev)}
-              title="Friend Notifications"
-              className="relative p-2.5 bg-slate-800 hover:bg-slate-700 rounded-full text-slate-300 hover:text-white transition cursor-pointer"
+              title="Notifications"
+              className="relative p-2.5 bg-slate-800/80 hover:bg-slate-700/80 border border-white/10 rounded-full text-slate-300 hover:text-white transition cursor-pointer"
             >
               <Bell className="w-4 h-4 sm:w-5 sm:h-5" />
               {requests.length > 0 && (
@@ -343,10 +358,10 @@ export default function HomePage() {
             </button>
 
             {showNotifDropdown && (
-              <div className="absolute right-0 mt-2 w-80 bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl overflow-hidden z-50">
-                <div className="px-4 py-3 bg-slate-800/70 border-b border-slate-800 flex items-center justify-between">
-                  <span className="text-xs font-bold uppercase tracking-wider text-slate-200">
-                    Notifications ({requests.length})
+              <div className="absolute right-0 mt-2 w-80 bg-slate-900/95 backdrop-blur-xl border border-white/10 rounded-2xl shadow-2xl overflow-hidden z-50">
+                <div className="px-4 py-3 bg-white/5 border-b border-white/10 flex items-center justify-between">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-slate-200">
+                    Requests ({requests.length})
                   </span>
                   <button
                     type="button"
@@ -354,16 +369,16 @@ export default function HomePage() {
                       setShowNotifDropdown(false);
                       setShowFriendsModal(true);
                     }}
-                    className="text-xs font-semibold text-indigo-400 hover:underline cursor-pointer"
+                    className="text-xs font-medium text-violet-400 hover:underline cursor-pointer"
                   >
-                    Manage All
+                    Manage
                   </button>
                 </div>
 
-                <div className="max-h-72 overflow-y-auto divide-y divide-slate-800/80">
+                <div className="max-h-72 overflow-y-auto divide-y divide-white/5">
                   {requests.length === 0 ? (
                     <div className="py-8 px-4 text-center text-xs text-slate-400">
-                      No new friend notifications right now.
+                      No new requests right now.
                     </div>
                   ) : (
                     requests.map((reqItem) => (
@@ -372,27 +387,31 @@ export default function HomePage() {
                         className="p-3 flex items-center justify-between gap-2"
                       >
                         <div className="min-w-0">
-                          <p className="text-xs font-semibold text-white truncate">
+                          <p className="text-sm font-medium text-white truncate">
                             {reqItem.from.name}
                           </p>
-                          <p className="text-[11px] text-slate-400 truncate">
-                            @{reqItem.from.username} sent a friend request
+                          <p className="text-xs text-slate-400 truncate">
+                            @{reqItem.from.username}
                           </p>
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           <button
                             type="button"
                             disabled={actionId === reqItem.requestId}
-                            onClick={() => handleNavRespondRequest(reqItem.requestId, "accept")}
+                            onClick={() =>
+                              handleNavRespondRequest(reqItem.requestId, "accept")
+                            }
                             title="Accept"
-                            className="p-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer"
+                            className="p-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white cursor-pointer"
                           >
                             <Check className="w-3.5 h-3.5" />
                           </button>
                           <button
                             type="button"
                             disabled={actionId === reqItem.requestId}
-                            onClick={() => handleNavRespondRequest(reqItem.requestId, "reject")}
+                            onClick={() =>
+                              handleNavRespondRequest(reqItem.requestId, "reject")
+                            }
                             title="Reject"
                             className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
                           >
@@ -407,27 +426,65 @@ export default function HomePage() {
             )}
           </div>
 
-          <button
-            type="button"
-            onClick={() => setShowProfileModal(true)}
-            title="Profile Settings"
-            className="w-10 h-10 rounded-full bg-indigo-600 border-2 border-indigo-400 overflow-hidden flex items-center justify-center font-bold text-sm uppercase cursor-pointer hover:ring-2 hover:ring-indigo-400/50 transition"
-          >
-            {user.profilePic ? (
-              <img src={user.profilePic} alt={user.name} className="w-full h-full object-cover" />
-            ) : (
-              user.name?.charAt(0)
-            )}
-          </button>
+          {/* Profile Picture Dropdown (Settings + Logout inside) */}
+          <div ref={profileBoxRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setShowProfileMenu((prev) => !prev)}
+              title="Account Menu"
+              className="flex items-center gap-1 pl-0.5 pr-1.5 py-0.5 rounded-full bg-slate-800/80 hover:bg-slate-700/80 border border-white/15 transition cursor-pointer"
+            >
+              <span className="w-9 h-9 rounded-full bg-gradient-to-br from-violet-600 to-indigo-600 overflow-hidden flex items-center justify-center font-bold text-sm uppercase">
+                {user.profilePic ? (
+                  <img
+                    src={user.profilePic}
+                    alt={user.name}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  user.name?.charAt(0)
+                )}
+              </span>
+              <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+            </button>
 
-          <button
-            type="button"
-            onClick={clearSession}
-            title="Logout"
-            className="p-2 text-slate-400 hover:text-red-400 transition cursor-pointer"
-          >
-            <LogOut className="w-5 h-5" />
-          </button>
+            {showProfileMenu && (
+              <div className="absolute right-0 mt-2 w-56 bg-slate-900/95 backdrop-blur-xl border border-white/10 rounded-2xl shadow-2xl overflow-hidden z-50 py-1.5">
+                <div className="px-3.5 py-2.5 border-b border-white/10">
+                  <p className="text-sm font-semibold text-white truncate">
+                    {user.name}
+                  </p>
+                  <p className="text-xs text-slate-400 truncate">
+                    @{user.username}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowProfileMenu(false);
+                    setShowProfileModal(true);
+                  }}
+                  className="w-full px-3.5 py-2.5 text-left text-sm text-slate-200 hover:bg-white/5 flex items-center gap-2.5 transition cursor-pointer"
+                >
+                  <Settings className="w-4 h-4 text-violet-400" />
+                  <span>Profile Settings</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowProfileMenu(false);
+                    clearSession();
+                  }}
+                  className="w-full px-3.5 py-2.5 text-left text-sm text-rose-300 hover:bg-rose-500/10 flex items-center gap-2.5 transition cursor-pointer"
+                >
+                  <LogOut className="w-4 h-4 text-rose-400" />
+                  <span>Logout</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
