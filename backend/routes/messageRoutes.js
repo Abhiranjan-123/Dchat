@@ -50,7 +50,8 @@ router.get('/:userId/:friendId', async (req, res) => {
       $or: [
         { sender: userId, receiver: friendId },
         { sender: friendId, receiver: userId }
-      ]
+      ],
+      deletedFor: { $ne: new mongoose.Types.ObjectId(userId) }
     }).sort({ createdAt: 1 });
 
     res.status(200).json({
@@ -71,11 +72,30 @@ router.post('/send', async (req, res) => {
       receiverId,
       type = 'text',
       text = '',
+      content = '',
       attachmentData = '',
+      mediaUrl = '',
+      imageUrl = '',
+      sketchData = '',
+      audioUrl = '',
+      videoUrl = '',
       fileName = '',
       mimeType = '',
-      filterName = ''
+      filterName = '',
+      replyTo = null
     } = req.body;
+
+    const resolvedAttachment =
+      attachmentData ||
+      mediaUrl ||
+      imageUrl ||
+      sketchData ||
+      audioUrl ||
+      videoUrl ||
+      (type === 'sticker' ? text || content : '') ||
+      '';
+
+    const resolvedText = (text || content || '').trim();
 
     if (!senderId || !receiverId) {
       return res.status(400).json({ message: 'senderId and receiverId are required.' });
@@ -109,11 +129,11 @@ router.post('/send', async (req, res) => {
       return res.status(403).json({ message: 'Add this user as a friend before sending messages.' });
     }
 
-    if (type === 'text' && !text.trim()) {
+    if (type === 'text' && !resolvedText) {
       return res.status(400).json({ message: 'Message text cannot be empty.' });
     }
 
-    if (type !== 'text' && !attachmentData) {
+    if (type !== 'text' && !resolvedAttachment) {
       return res.status(400).json({ message: 'Attachment data is required for this message type.' });
     }
 
@@ -121,11 +141,13 @@ router.post('/send', async (req, res) => {
       sender: sender._id,
       receiver: receiver._id,
       type,
-      text: text.trim(),
-      attachmentData,
+      text: resolvedText,
+      attachmentData: resolvedAttachment,
+      mediaUrl: resolvedAttachment,
       fileName,
       mimeType,
-      filterName
+      filterName,
+      replyTo: replyTo || undefined
     });
 
     emitToParticipants(req, senderId, receiverId, 'new_message', created);
@@ -171,11 +193,12 @@ router.put('/edit/:messageId', async (req, res) => {
   }
 });
 
-// DELETE /api/messages/:messageId (Delete specific message for both sides)
+// DELETE /api/messages/:messageId (Delete for me OR delete for everyone)
 router.delete('/:messageId', async (req, res) => {
   try {
     const { messageId } = req.params;
     const userId = req.body?.userId || req.query?.userId;
+    const scope = req.body?.scope || (req.body?.forEveryone ? 'everyone' : 'everyone');
 
     if (!mongoose.Types.ObjectId.isValid(messageId)) {
       return res.status(400).json({ message: 'Invalid message ID.' });
@@ -192,10 +215,24 @@ router.delete('/:messageId', async (req, res) => {
       return res.status(403).json({ message: 'Not authorized to delete this message.' });
     }
 
+    if (scope === 'me') {
+      await Message.findByIdAndUpdate(messageId, {
+        $addToSet: { deletedFor: new mongoose.Types.ObjectId(userId) }
+      });
+
+      return res.status(200).json({
+        message: 'Message deleted for you.',
+        messageId: msg._id.toString(),
+        scope: 'me'
+      });
+    }
+
     const payload = {
       messageId: msg._id.toString(),
       sender: msg.sender.toString(),
-      receiver: msg.receiver.toString()
+      receiver: msg.receiver.toString(),
+      scope: 'everyone',
+      forEveryone: true
     };
 
     await Message.findByIdAndDelete(messageId);
@@ -232,10 +269,8 @@ router.post('/react/:messageId', async (req, res) => {
 
     if (existingIdx !== -1) {
       if (msg.reactions[existingIdx].emoji === emoji) {
-        // Same emoji clicked again -> remove reaction
         msg.reactions.splice(existingIdx, 1);
       } else {
-        // Switch emoji
         msg.reactions[existingIdx].emoji = emoji;
       }
     } else {
