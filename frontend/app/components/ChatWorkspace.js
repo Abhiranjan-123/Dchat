@@ -22,6 +22,7 @@ import {
   MessageSquare,
   ChevronLeft,
   Loader2,
+  CornerUpLeft,
 } from "lucide-react";
 
 const normalizeMsg = (m) => {
@@ -30,6 +31,18 @@ const normalizeMsg = (m) => {
   const resolvedText = m.text ?? m.content ?? "";
   const resolvedMedia =
     m.mediaUrl || m.imageUrl || m.audioUrl || m.videoUrl || "";
+
+  const rawReply = m.replyTo || m.reply || null;
+  const replyTo = rawReply
+    ? {
+        id: rawReply.id || rawReply._id || "",
+        senderId: rawReply.senderId || rawReply.sender?._id || rawReply.sender || "",
+        senderName: rawReply.senderName || rawReply.sender?.name || "",
+        type: (rawReply.type || "text").toLowerCase(),
+        text: rawReply.text ?? rawReply.content ?? "",
+        mediaUrl: rawReply.mediaUrl || rawReply.imageUrl || "",
+      }
+    : null;
 
   return {
     id:
@@ -43,6 +56,7 @@ const normalizeMsg = (m) => {
     content: resolvedText,
     mediaUrl: resolvedMedia,
     duration: m.duration || 0,
+    replyTo,
     createdAt: m.createdAt || new Date().toISOString(),
   };
 };
@@ -57,6 +71,17 @@ const isGifUrlOrData = (val = "") =>
   typeof val === "string" &&
   (val.startsWith("data:image/gif") || /\.gif(\?|$)/i.test(val));
 
+const getReplyPreviewLabel = (msg) => {
+  if (!msg) return "";
+  if (msg.type === "text") return msg.text || "Message";
+  if (msg.type === "audio" || msg.type === "voice") return "Voice message";
+  if (msg.type === "video") return "Video";
+  if (msg.type === "gif") return "GIF";
+  if (msg.type === "sketch") return "Sketch";
+  if (msg.type === "sticker") return msg.text ? `Sticker ${msg.text}` : "Sticker";
+  return msg.text || "Photo";
+};
+
 export default function ChatWorkspace({
   user,
   friends = [],
@@ -66,6 +91,7 @@ export default function ChatWorkspace({
   const [activeFriend, setActiveFriend] = useState(null);
   const [messages, setMessages] = useState([]);
   const [text, setText] = useState("");
+  const [replyTarget, setReplyTarget] = useState(null);
   const [loadingMsgs, setLoadingMsgs] = useState(false);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState("");
@@ -115,6 +141,11 @@ export default function ChatWorkspace({
       setActiveFriend(friends[0] || null);
     }
   }, [friends, activeFriend]);
+
+  // Clear reply target when switching chats
+  useEffect(() => {
+    setReplyTarget(null);
+  }, [activeFriend?.id]);
 
   const appendUniqueMessage = useCallback((rawMsg) => {
     const msg = normalizeMsg(rawMsg);
@@ -312,6 +343,20 @@ export default function ChatWorkspace({
           ? content.trim()
           : (content || "").trim() || fallbackText;
 
+      const formattedReply = replyTarget
+        ? {
+            id: replyTarget.id,
+            senderId: replyTarget.senderId,
+            senderName:
+              replyTarget.senderId === user.id
+                ? user.name || "You"
+                : activeFriend?.name || activeFriend?.username || "Friend",
+            type: replyTarget.type,
+            text: getReplyPreviewLabel(replyTarget),
+            mediaUrl: replyTarget.mediaUrl || "",
+          }
+        : null;
+
       const payload = {
         senderId: user.id,
         receiverId: activeFriend.id,
@@ -320,6 +365,8 @@ export default function ChatWorkspace({
         content: finalText,
         mediaUrl,
         duration,
+        replyTo: formattedReply,
+        replyToId: formattedReply?.id || undefined,
       };
 
       try {
@@ -336,11 +383,13 @@ export default function ChatWorkspace({
           text: savedRaw.text ?? savedRaw.content ?? payload.text,
           content: savedRaw.content ?? savedRaw.text ?? payload.content,
           mediaUrl: savedRaw.mediaUrl || payload.mediaUrl,
+          replyTo: savedRaw.replyTo || formattedReply,
         });
 
         appendUniqueMessage(savedMsg);
         socketRef.current?.emit("send_message", savedMsg);
         if (type === "text") setText("");
+        setReplyTarget(null);
       } catch (err) {
         const errMsg =
           err?.response?.data?.message ||
@@ -351,7 +400,7 @@ export default function ChatWorkspace({
         setSending(false);
       }
     },
-    [user?.id, activeFriend?.id, appendUniqueMessage]
+    [user?.id, user?.name, activeFriend, replyTarget, appendUniqueMessage]
   );
 
   const startVoiceRecording = async () => {
@@ -499,6 +548,28 @@ export default function ChatWorkspace({
   };
 
   const sortedFriends = useMemo(() => friends, [friends]);
+
+  const senderDisplayName = activeFriend?.name || activeFriend?.username || "F";
+  const senderInitial = senderDisplayName.trim().charAt(0).toUpperCase() || "F";
+
+  const renderQuotedReply = (reply, isMine) => {
+    if (!reply) return null;
+    const who =
+      reply.senderName ||
+      (reply.senderId === user.id ? user.name || "You" : senderDisplayName);
+    return (
+      <div
+        className={`mb-2 px-3 py-1.5 rounded-xl border-l-2 text-xs ${
+          isMine
+            ? "bg-black/20 border-white/70 text-white/90"
+            : "bg-slate-900/75 border-violet-400 text-slate-300"
+        }`}
+      >
+        <p className="font-semibold text-[11px] opacity-90 truncate">{who}</p>
+        <p className="truncate opacity-85">{reply.text || "Message"}</p>
+      </div>
+    );
+  };
 
   const renderMessageBody = (m) => {
     const src =
@@ -813,17 +884,64 @@ export default function ChatWorkspace({
                   return (
                     <div
                       key={m.id || idx}
-                      className={`flex ${isMine ? "justify-end" : "justify-start"}`}
+                      className={`group flex items-end gap-2 ${
+                        isMine ? "justify-end" : "justify-start"
+                      }`}
                     >
+                      {/* Incoming sender avatar/initial circle shown only for messages coming from friend */}
+                      {!isMine && (
+                        <div
+                          title={senderDisplayName}
+                          className="w-7 h-7 rounded-full bg-gradient-to-br from-violet-600 to-indigo-600 border border-white/15 overflow-hidden flex items-center justify-center text-[11px] font-bold text-white uppercase shrink-0 mb-0.5"
+                        >
+                          {activeFriend?.profilePic ? (
+                            <img
+                              src={activeFriend.profilePic}
+                              alt={senderDisplayName}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            senderInitial
+                          )}
+                        </div>
+                      )}
+
+                      {/* Reply button on left of sent messages */}
+                      {isMine && (
+                        <button
+                          type="button"
+                          onClick={() => setReplyTarget(m)}
+                          title="Reply to message"
+                          aria-label="Reply to message"
+                          className="p-1.5 rounded-full text-slate-400 hover:text-white hover:bg-white/10 opacity-75 sm:opacity-0 sm:group-hover:opacity-100 transition cursor-pointer shrink-0"
+                        >
+                          <CornerUpLeft className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+
                       <div
-                        className={`max-w-[85%] sm:max-w-[65%] rounded-2xl px-4 py-2.5 text-[15px] leading-relaxed break-words shadow-sm ${
+                        className={`max-w-[80%] sm:max-w-[65%] rounded-2xl px-4 py-2.5 text-[15px] leading-relaxed break-words shadow-sm ${
                           isMine
                             ? "bg-gradient-to-br from-violet-600 to-indigo-600 text-white rounded-br-sm"
                             : "bg-slate-800/90 border border-white/10 text-slate-100 rounded-bl-sm"
                         }`}
                       >
+                        {renderQuotedReply(m.replyTo, isMine)}
                         {renderMessageBody(m)}
                       </div>
+
+                      {/* Reply button on right of incoming messages */}
+                      {!isMine && (
+                        <button
+                          type="button"
+                          onClick={() => setReplyTarget(m)}
+                          title="Reply to message"
+                          aria-label="Reply to message"
+                          className="p-1.5 rounded-full text-slate-400 hover:text-white hover:bg-white/10 opacity-75 sm:opacity-0 sm:group-hover:opacity-100 transition cursor-pointer shrink-0"
+                        >
+                          <CornerUpLeft className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   );
                 })
@@ -836,6 +954,31 @@ export default function ChatWorkspace({
               ref={toolsRef}
               className="p-2.5 sm:px-5 sm:py-3.5 bg-slate-900/85 backdrop-blur-xl border-t border-white/10 relative shrink-0"
             >
+              {/* Active Reply Preview Bar */}
+              {replyTarget && (
+                <div className="mb-2 px-3.5 py-2 rounded-2xl bg-slate-800/90 border-l-2 border-violet-400 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-semibold text-violet-300 truncate">
+                      Replying to{" "}
+                      {replyTarget.senderId === user.id
+                        ? user.name || "You"
+                        : senderDisplayName}
+                    </p>
+                    <p className="text-xs text-slate-300 truncate">
+                      {getReplyPreviewLabel(replyTarget)}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setReplyTarget(null)}
+                    aria-label="Cancel reply"
+                    className="p-1 rounded-lg text-slate-400 hover:text-white cursor-pointer shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
               {/* Pop-over menu behind `+` icon: Voice, GIF/Sticker, Sketch, Snap, Photo/GIF, Video */}
               {toolsOpen && !recording && (
                 <div className="mb-2.5 p-2 bg-slate-900/95 border border-white/15 rounded-2xl shadow-2xl flex items-center justify-around sm:justify-start sm:gap-2 flex-wrap">
@@ -980,7 +1123,11 @@ export default function ChatWorkspace({
                     type="text"
                     value={text}
                     onChange={(e) => setText(e.target.value)}
-                    placeholder="Write a message..."
+                    placeholder={
+                      replyTarget
+                        ? "Write a reply..."
+                        : "Write a message..."
+                    }
                     className="flex-1 min-w-0 px-4 py-2.5 bg-slate-800/85 border border-white/10 focus:border-violet-400/70 rounded-full text-[15px] text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-500/20 transition"
                   />
 
