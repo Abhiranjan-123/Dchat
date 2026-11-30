@@ -25,6 +25,7 @@ const isOriginAllowed = (origin) => {
 };
 
 const io = new Server(server, {
+  maxHttpBufferSize: 25e6,
   cors: {
     origin: (origin, callback) => {
       if (isOriginAllowed(origin)) {
@@ -66,11 +67,15 @@ app.get('/health', (req, res) => {
 });
 
 io.on('connection', (socket) => {
-  socket.on('join_user', (userId) => {
+  const joinRoom = (userId) => {
     if (userId) {
       socket.join(String(userId));
     }
-  });
+  };
+
+  socket.on('register', joinRoom);
+  socket.on('join', joinRoom);
+  socket.on('join_user', joinRoom);
 
   socket.on('leave_user', (userId) => {
     if (userId) {
