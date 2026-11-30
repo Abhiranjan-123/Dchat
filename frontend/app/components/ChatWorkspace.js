@@ -26,6 +26,7 @@ import {
   Heart,
   Trash2,
   MoreVertical,
+  Sparkles,
 } from "lucide-react";
 
 const REACTION_EMOJIS = ["❤️", "😂", "🔥", "👍"];
@@ -38,21 +39,9 @@ const normalizeId = (val) => {
 
 const normalizeReactions = (raw) => {
   const map = {};
-  for (const e of REACTION_EMOJIS) {
-    map[e] = [];
-  }
+  for (const e of REACTION_EMOJIS) map[e] = [];
 
-  if (
-    raw?.reactions &&
-    typeof raw.reactions === "object" &&
-    !Array.isArray(raw.reactions)
-  ) {
-    for (const [emoji, users] of Object.entries(raw.reactions)) {
-      if (Array.isArray(users)) {
-        map[emoji] = users.map(normalizeId).filter(Boolean);
-      }
-    }
-  } else if (Array.isArray(raw?.reactions)) {
+  if (Array.isArray(raw?.reactions)) {
     for (const item of raw.reactions) {
       const emoji = item?.emoji;
       const uid = normalizeId(item?.userId || item?.user);
@@ -61,11 +50,12 @@ const normalizeReactions = (raw) => {
         if (!map[emoji].includes(uid)) map[emoji].push(uid);
       }
     }
-  }
-
-  if (Array.isArray(raw?.likes) && raw.likes.length > 0) {
-    const likeUsers = raw.likes.map(normalizeId).filter(Boolean);
-    map["❤️"] = Array.from(new Set([...(map["❤️"] || []), ...likeUsers]));
+  } else if (raw?.reactions && typeof raw.reactions === "object") {
+    for (const [emoji, users] of Object.entries(raw.reactions)) {
+      if (Array.isArray(users)) {
+        map[emoji] = users.map(normalizeId).filter(Boolean);
+      }
+    }
   }
 
   return map;
@@ -76,12 +66,12 @@ const normalizeMsg = (m) => {
   const rawType = (m.type || "text").toLowerCase();
   const resolvedText = m.text ?? m.content ?? "";
   const resolvedMedia =
+    m.attachmentData ||
     m.mediaUrl ||
     m.imageUrl ||
     m.sketchUrl ||
     m.audioUrl ||
     m.videoUrl ||
-    m.fileUrl ||
     (rawType === "sketch" &&
     typeof resolvedText === "string" &&
     resolvedText.startsWith("data:")
@@ -103,8 +93,6 @@ const normalizeMsg = (m) => {
     : null;
 
   const reactions = normalizeReactions(m);
-  const likes = reactions["❤️"] || [];
-
   const deletedFor = Array.isArray(m.deletedFor)
     ? m.deletedFor.map(normalizeId).filter(Boolean)
     : [];
@@ -119,12 +107,12 @@ const normalizeMsg = (m) => {
     text: resolvedText,
     content: resolvedText,
     mediaUrl: resolvedMedia,
+    attachmentData: resolvedMedia,
     duration: m.duration || 0,
     replyTo,
     reactions,
-    likes,
     deletedFor,
-    deletedForEveryone: Boolean(m.deletedForEveryone || m.isDeletedEveryone),
+    deletedForEveryone: Boolean(m.deletedForEveryone),
     createdAt: m.createdAt || new Date().toISOString(),
   };
 };
@@ -159,7 +147,7 @@ const writeCachedMessages = (uid1, uid2, msgs) => {
     const trimmed = Array.isArray(msgs) ? msgs.slice(-150) : [];
     window.localStorage.setItem(key, JSON.stringify(trimmed));
   } catch {
-    // Ignore storage quota errors on large base64 media
+    // Ignore quota errors
   }
 };
 
@@ -189,8 +177,8 @@ const mergeMessageLists = (existingList, incomingList) => {
         ...prev,
         ...next,
         mediaUrl: next.mediaUrl || prev.mediaUrl,
+        attachmentData: next.attachmentData || prev.attachmentData,
         reactions: mergedReactions,
-        likes: mergedReactions["❤️"] || next.likes || prev.likes || [],
         deletedFor: Array.from(
           new Set([...(prev.deletedFor || []), ...(next.deletedFor || [])])
         ),
@@ -212,8 +200,7 @@ const extractMediaData = (input) => {
       input.dataUrl ||
       input.image ||
       input.sketch ||
-      input.audioUrl ||
-      input.videoUrl ||
+      input.attachmentData ||
       input.mediaUrl ||
       input.url ||
       ""
@@ -265,16 +252,31 @@ export default function ChatWorkspace({
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState("");
 
+  // 90% screen sketch showcase modal for receiver
+  const [showcaseSketch, setShowcaseSketch] = useState(null);
+  const [showcaseReplyText, setShowcaseReplyText] = useState("");
+
+  // 10-second auto-show banner/card on sender's screen when receiver replies
+  const [autoReplyBanner, setAutoReplyBanner] = useState(null);
+  const [replyCountdown, setReplyCountdown] = useState(0);
+
+  // Message action states
   const [openReactionMsgId, setOpenReactionMsgId] = useState(null);
   const [openMenuMsgId, setOpenMenuMsgId] = useState(null);
+  const [openChatMenuFriendId, setOpenChatMenuFriendId] = useState(null);
+
+  // Delete confirmation modal: { kind: "message" | "chat", msg?, friend?, mode: "me" | "everyone" }
   const [deletePrompt, setDeletePrompt] = useState(null);
 
+  // Voice recording state
   const [recording, setRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
 
+  // Mobile friend switcher & `+` menu
   const [mobileFriendPickerOpen, setMobileFriendPickerOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
 
+  // Modals
   const [showSketchModal, setShowSketchModal] = useState(false);
   const [showCameraModal, setShowCameraModal] = useState(false);
   const [showStickerModal, setShowStickerModal] = useState(false);
@@ -302,6 +304,26 @@ export default function ChatWorkspace({
   useEffect(() => {
     recordSecondsRef.current = recordSeconds;
   }, [recordSeconds]);
+
+  // 10-second timer for auto-shown reply on sender screen
+  useEffect(() => {
+    if (!autoReplyBanner) {
+      setReplyCountdown(0);
+      return;
+    }
+    setReplyCountdown(10);
+    const interval = setInterval(() => {
+      setReplyCountdown((prev) => {
+        if (prev <= 1) {
+          clearInterval(interval);
+          setAutoReplyBanner(null);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [autoReplyBanner]);
 
   useEffect(() => {
     if (!currentUserId || !activeFriendId) return;
@@ -337,6 +359,7 @@ export default function ChatWorkspace({
       setMobileFriendPickerOpen(false);
       setOpenMenuMsgId(null);
       setOpenReactionMsgId(null);
+      setOpenChatMenuFriendId(null);
       setReplyTarget(null);
       onSelectFriend?.(friendObj);
     },
@@ -366,6 +389,7 @@ export default function ChatWorkspace({
     setMessages((prev) => mergeMessageLists(prev, [msg]));
   }, []);
 
+  // Connect Socket.io
   useEffect(() => {
     if (!currentUserId) return;
 
@@ -382,6 +406,7 @@ export default function ChatWorkspace({
     const registerUser = () => {
       socket.emit("register", currentUserId);
       socket.emit("join", currentUserId);
+      socket.emit("join_user", currentUserId);
     };
 
     socket.on("connect", registerUser);
@@ -422,22 +447,35 @@ export default function ChatWorkspace({
           (f) => normalizeId(f.id || f._id) === msg.senderId
         );
         const senderLabel =
-          senderObj?.name || senderObj?.username || "New Message";
-        const preview = msg.deletedForEveryone
-          ? "Message deleted"
-          : msg.type === "text"
-          ? msg.text
-          : msg.type === "audio" || msg.type === "voice"
-          ? "Sent a voice message"
-          : msg.type === "video"
-          ? "Sent a video"
-          : msg.type === "gif"
-          ? "Sent a GIF"
-          : msg.type === "sketch"
-          ? "Sent a sketch"
-          : msg.type === "sticker"
-          ? `Sent a sticker ${msg.text || ""}`
-          : "Sent a photo";
+          senderObj?.name || senderObj?.username || "Friend";
+
+        // 1. If incoming sketch -> 90% screen showcase on receiver side
+        if (msg.type === "sketch" && msg.mediaUrl) {
+          setShowcaseSketch({ ...msg, senderName: senderLabel });
+        }
+
+        // 2. If incoming message is a reply to our message -> show automatically for 10 seconds
+        if (msg.replyTo) {
+          setAutoReplyBanner({
+            ...msg,
+            senderName: senderLabel,
+          });
+        }
+
+        const preview =
+          msg.type === "text"
+            ? msg.text
+            : msg.type === "audio" || msg.type === "voice"
+            ? "Sent a voice message"
+            : msg.type === "video"
+            ? "Sent a video"
+            : msg.type === "gif"
+            ? "Sent a GIF"
+            : msg.type === "sketch"
+            ? "Sent a sketch"
+            : msg.type === "sticker"
+            ? `Sent a sticker ${msg.text || ""}`
+            : "Sent a photo";
 
         if (!isCurrentChat || document.hidden) {
           onNotify?.(senderLabel, preview);
@@ -445,43 +483,10 @@ export default function ChatWorkspace({
       }
     };
 
-    const handleMessageLiked = (data) => {
-      const msgId = normalizeId(data?.messageId || data?.id || data?._id);
-      if (!msgId) return;
-      const emoji = data?.emoji || "❤️";
-      const actorId = normalizeId(data?.userId);
-      const incomingReactions =
-        data?.reactions && typeof data.reactions === "object"
-          ? normalizeReactions({ reactions: data.reactions })
-          : null;
-
-      setMessages((prev) =>
-        prev.map((m) => {
-          if (m.id !== msgId) return m;
-          if (incomingReactions) {
-            return {
-              ...m,
-              reactions: incomingReactions,
-              likes: incomingReactions["❤️"] || [],
-            };
-          }
-          if (!actorId) return m;
-          const currentList = m.reactions?.[emoji] || [];
-          const exists = currentList.includes(actorId);
-          const updatedList = exists
-            ? currentList.filter((id) => id !== actorId)
-            : [...currentList, actorId];
-          const updatedReactions = {
-            ...(m.reactions || {}),
-            [emoji]: updatedList,
-          };
-          return {
-            ...m,
-            reactions: updatedReactions,
-            likes: updatedReactions["❤️"] || [],
-          };
-        })
-      );
+    const handleMessageUpdated = (raw) => {
+      const updated = normalizeMsg(raw);
+      if (!updated?.id) return;
+      setMessages((prev) => mergeMessageLists(prev, [updated]));
     };
 
     const handleMessageDeleted = (data) => {
@@ -490,19 +495,7 @@ export default function ChatWorkspace({
       const scope = data?.scope || (data?.forEveryone ? "everyone" : "me");
 
       if (scope === "everyone" || data?.deletedForEveryone) {
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === msgId
-              ? {
-                  ...m,
-                  deletedForEveryone: true,
-                  text: "",
-                  content: "",
-                  mediaUrl: "",
-                }
-              : m
-          )
-        );
+        setMessages((prev) => prev.filter((m) => m.id !== msgId));
       } else {
         const targetUserId = normalizeId(data?.userId);
         if (!targetUserId || targetUserId === currentUserId) {
@@ -512,17 +505,35 @@ export default function ChatWorkspace({
       }
     };
 
+    const handleConversationDeleted = (data) => {
+      const uA = normalizeId(data?.userId);
+      const uB = normalizeId(data?.friendId);
+      const currentFriendId = normalizeId(
+        activeFriendRef.current?.id || activeFriendRef.current?._id
+      );
+      if (
+        currentFriendId &&
+        ((uA === currentUserId && uB === currentFriendId) ||
+          (uB === currentUserId && uA === currentFriendId))
+      ) {
+        setMessages([]);
+        writeCachedMessages(currentUserId, currentFriendId, []);
+      }
+    };
+
     socket.on("receive_message", handleIncoming);
     socket.on("new_message", handleIncoming);
-    socket.on("message_liked", handleMessageLiked);
+    socket.on("message_updated", handleMessageUpdated);
     socket.on("message_deleted", handleMessageDeleted);
+    socket.on("conversation_deleted", handleConversationDeleted);
 
     return () => {
       socket.off("connect", registerUser);
       socket.off("receive_message", handleIncoming);
       socket.off("new_message", handleIncoming);
-      socket.off("message_liked", handleMessageLiked);
+      socket.off("message_updated", handleMessageUpdated);
       socket.off("message_deleted", handleMessageDeleted);
+      socket.off("conversation_deleted", handleConversationDeleted);
       socket.disconnect();
       socketRef.current = null;
     };
@@ -584,6 +595,9 @@ export default function ChatWorkspace({
         setOpenMenuMsgId(null);
         setOpenReactionMsgId(null);
       }
+      if (!e.target.closest?.("[data-chat-menu-container]")) {
+        setOpenChatMenuFriendId(null);
+      }
     };
     document.addEventListener("mousedown", handleOutside);
     return () => document.removeEventListener("mousedown", handleOutside);
@@ -615,8 +629,18 @@ export default function ChatWorkspace({
   }, []);
 
   const dispatchMessage = useCallback(
-    async ({ type = "text", content = "", mediaUrl = "", duration = 0 }) => {
-      if (!currentUserId || !activeFriendId) {
+    async ({
+      type = "text",
+      content = "",
+      mediaUrl = "",
+      duration = 0,
+      targetFriend = null,
+      explicitReply = undefined,
+    }) => {
+      const recipient = targetFriend || activeFriend;
+      const recipientId = normalizeId(recipient?.id || recipient?._id);
+
+      if (!currentUserId || !recipientId) {
         setSendError("Please select a friend first.");
         return;
       }
@@ -656,35 +680,36 @@ export default function ChatWorkspace({
           ? content.trim()
           : (content || "").trim() || fallbackText;
 
-      const formattedReply = replyTarget
+      const activeReplySource =
+        explicitReply !== undefined ? explicitReply : replyTarget;
+
+      const formattedReply = activeReplySource
         ? {
-            id: replyTarget.id,
-            senderId: replyTarget.senderId,
+            id: activeReplySource.id || "",
+            senderId: activeReplySource.senderId || "",
             senderName:
-              replyTarget.senderId === currentUserId
-                ? user.name || "You"
-                : activeFriend?.name || activeFriend?.username || "Friend",
-            type: replyTarget.type,
-            text: getReplyPreviewLabel(replyTarget),
-            mediaUrl: replyTarget.deletedForEveryone
-              ? ""
-              : replyTarget.mediaUrl || "",
+              activeReplySource.senderName ||
+              (activeReplySource.senderId === currentUserId
+                ? user?.name || "You"
+                : recipient?.name || recipient?.username || "Friend"),
+            type: activeReplySource.type || "text",
+            text: getReplyPreviewLabel(activeReplySource),
+            mediaUrl: activeReplySource.mediaUrl || "",
           }
         : null;
 
       const payload = {
         senderId: currentUserId,
-        receiverId: activeFriendId,
+        receiverId: recipientId,
         type,
         text: finalText,
         content: finalText,
-        mediaUrl,
+        attachmentData: mediaUrl || "",
+        mediaUrl: mediaUrl || "",
         imageUrl: type === "sketch" || type === "image" ? mediaUrl : undefined,
-        audioUrl: type === "audio" ? mediaUrl : undefined,
-        videoUrl: type === "video" ? mediaUrl : undefined,
+        sketchData: type === "sketch" ? mediaUrl : undefined,
         duration,
         replyTo: formattedReply,
-        replyToId: formattedReply?.id || undefined,
       };
 
       try {
@@ -697,25 +722,30 @@ export default function ChatWorkspace({
         const savedMsg = normalizeMsg({
           ...payload,
           ...savedRaw,
-          type: savedRaw.type || payload.type,
-          senderId: savedRaw.senderId || payload.senderId,
-          receiverId: savedRaw.receiverId || payload.receiverId,
+          senderId: savedRaw.sender || savedRaw.senderId || payload.senderId,
+          receiverId:
+            savedRaw.receiver || savedRaw.receiverId || payload.receiverId,
           text: savedRaw.text ?? savedRaw.content ?? payload.text,
-          content: savedRaw.content ?? savedRaw.text ?? payload.content,
           mediaUrl:
+            savedRaw.attachmentData ||
             savedRaw.mediaUrl ||
-            savedRaw.imageUrl ||
-            savedRaw.sketchUrl ||
-            savedRaw.audioUrl ||
-            savedRaw.videoUrl ||
             payload.mediaUrl,
           replyTo: savedRaw.replyTo || formattedReply,
         });
 
-        upsertMessage(savedMsg);
-        socketRef.current?.emit("send_message", savedMsg);
-        if (type === "text") setText("");
-        setReplyTarget(null);
+        if (recipientId === activeFriendId) {
+          upsertMessage(savedMsg);
+        } else {
+          const prevCache = readCachedMessages(currentUserId, recipientId);
+          writeCachedMessages(
+            currentUserId,
+            recipientId,
+            mergeMessageLists(prevCache, [savedMsg])
+          );
+        }
+
+        if (type === "text" && explicitReply === undefined) setText("");
+        if (explicitReply === undefined) setReplyTarget(null);
       } catch (err) {
         const errMsg =
           err?.response?.data?.message ||
@@ -726,85 +756,78 @@ export default function ChatWorkspace({
         setSending(false);
       }
     },
-    [
-      currentUserId,
-      activeFriendId,
-      activeFriend,
-      user?.name,
-      replyTarget,
-      upsertMessage,
-    ]
+    [currentUserId, activeFriend, activeFriendId, user?.name, replyTarget, upsertMessage]
   );
 
+  // Send reply directly from the 90% Sketch Showcase Modal
+  const handleShowcaseReplySubmit = (e) => {
+    e.preventDefault();
+    const trimmed = showcaseReplyText.trim();
+    if (!trimmed || !showcaseSketch) return;
+
+    const senderFriendObj =
+      friends.find(
+        (f) => normalizeId(f.id || f._id) === showcaseSketch.senderId
+      ) || {
+        id: showcaseSketch.senderId,
+        name: showcaseSketch.senderName || "Friend",
+      };
+
+    dispatchMessage({
+      type: "text",
+      content: trimmed,
+      targetFriend: senderFriendObj,
+      explicitReply: {
+        id: showcaseSketch.id,
+        senderId: showcaseSketch.senderId,
+        senderName: showcaseSketch.senderName || "Friend",
+        type: "sketch",
+        text: "Sketch",
+        mediaUrl: showcaseSketch.mediaUrl || "",
+      },
+    });
+
+    setShowcaseReplyText("");
+    setShowcaseSketch(null);
+  };
+
+  // Toggle 1 of the 4 specific emojis via /messages/react/:id
   const handleToggleEmojiReaction = useCallback(
     async (msg, emoji = "❤️") => {
       if (!msg?.id || !currentUserId || msg.deletedForEveryone) return;
       setOpenReactionMsgId(null);
       setOpenMenuMsgId(null);
 
-      const currentUsers = msg.reactions?.[emoji] || [];
-      const alreadyReacted = currentUsers.includes(currentUserId);
-      const updatedEmojiUsers = alreadyReacted
-        ? currentUsers.filter((id) => id !== currentUserId)
-        : [...currentUsers, currentUserId];
-
-      const nextReactions = {
-        ...(msg.reactions || {}),
-        [emoji]: updatedEmojiUsers,
-      };
-      const nextLikes = nextReactions["❤️"] || [];
-
-      setMessages((prev) =>
-        prev.map((item) =>
-          item.id === msg.id
-            ? { ...item, reactions: nextReactions, likes: nextLikes }
-            : item
-        )
-      );
-
-      socketRef.current?.emit("like_message", {
-        messageId: msg.id,
-        userId: currentUserId,
-        receiverId: activeFriendId,
-        emoji,
-        reactions: nextReactions,
-        likes: nextLikes,
-      });
-
       try {
         const { data } = await axios.post(
-          `${API_BASE_URL}/messages/${msg.id}/like`,
+          `${API_BASE_URL}/messages/react/${msg.id}`,
           { userId: currentUserId, emoji }
         );
-        if (data?.reactions || Array.isArray(data?.likes)) {
-          const synced = normalizeReactions(data);
-          setMessages((prev) =>
-            prev.map((item) =>
-              item.id === msg.id
-                ? {
-                    ...item,
-                    reactions: synced,
-                    likes: synced["❤️"] || [],
-                  }
-                : item
-            )
-          );
-          socketRef.current?.emit("message_liked", {
-            messageId: msg.id,
-            userId: currentUserId,
-            receiverId: activeFriendId,
-            emoji,
-            reactions: synced,
-            likes: synced["❤️"] || [],
-          });
+        if (data?.message) {
+          upsertMessage(data.message);
         }
       } catch {
-        // Optimistic emoji reaction remains active
+        const currentUsers = msg.reactions?.[emoji] || [];
+        const exists = currentUsers.includes(currentUserId);
+        const updatedList = exists
+          ? currentUsers.filter((id) => id !== currentUserId)
+          : [...currentUsers, currentUserId];
+        setMessages((prev) =>
+          prev.map((item) =>
+            item.id === msg.id
+              ? {
+                  ...item,
+                  reactions: { ...(item.reactions || {}), [emoji]: updatedList },
+                }
+              : item
+          )
+        );
       }
     },
-    [currentUserId, activeFriendId]
+    [currentUserId, upsertMessage]
   );
 
+  // Delete single message ("me" | "everyone")
   const executeDeleteMessage = useCallback(
     async (msg, mode = "me") => {
       if (!msg?.id || !currentUserId) return;
@@ -812,35 +835,10 @@ export default function ChatWorkspace({
       setOpenMenuMsgId(null);
 
       if (mode === "everyone") {
-        setMessages((prev) =>
-          prev.map((item) =>
-            item.id === msg.id
-              ? {
-                  ...item,
-                  deletedForEveryone: true,
-                  text: "",
-                  content: "",
-                  mediaUrl: "",
-                }
-              : item
-          )
-        );
-
-        socketRef.current?.emit("delete_message", {
-          messageId: msg.id,
-          userId: currentUserId,
-          receiverId: activeFriendId,
-          scope: "everyone",
-          forEveryone: true,
-        });
-
+        setMessages((prev) => prev.filter((item) => item.id !== msg.id));
         try {
           await axios.delete(`${API_BASE_URL}/messages/${msg.id}`, {
-            data: {
-              userId: currentUserId,
-              scope: "everyone",
-              forEveryone: true,
-            },
+            data: { userId: currentUserId, scope: "everyone", forEveryone: true },
           });
         } catch {
           // Keep UI updated
@@ -848,14 +846,40 @@ export default function ChatWorkspace({
       } else {
         hiddenIdsRef.current.add(msg.id);
         setMessages((prev) => prev.filter((item) => item.id !== msg.id));
-
         try {
           await axios.delete(`${API_BASE_URL}/messages/${msg.id}`, {
             data: { userId: currentUserId, scope: "me", forEveryone: false },
           });
         } catch {
-          // Hidden locally for current user
+          // Hidden locally
         }
+      }
+    },
+    [currentUserId]
+  );
+
+  // Delete entire specific chat ("me" | "everyone")
+  const executeDeleteSpecificChat = useCallback(
+    async (friendObj, mode = "me") => {
+      const targetId = normalizeId(friendObj?.id || friendObj?._id);
+      if (!currentUserId || !targetId) return;
+      setDeletePrompt(null);
+      setOpenChatMenuFriendId(null);
+
+      if (targetId === activeFriendId) {
+        setMessages([]);
+      }
+      writeCachedMessages(currentUserId, targetId, []);
+
+      try {
+        await axios.delete(
+          `${API_BASE_URL}/messages/conversation/${currentUserId}/${targetId}`,
+          {
+            data: { userId: currentUserId, scope: mode },
+          }
+        );
+      } catch {
+        // Keep local state cleared
       }
     },
     [currentUserId, activeFriendId]
@@ -934,7 +958,7 @@ export default function ChatWorkspace({
       try {
         recorder.stop();
       } catch {
-        // ignore stop error
+        // ignore
       }
     }
     cleanupRecordingResources();
@@ -1030,7 +1054,6 @@ export default function ChatWorkspace({
   );
 
   const sortedFriends = useMemo(() => friends, [friends]);
-
   const senderDisplayName = activeFriend?.name || activeFriend?.username || "F";
   const senderInitial = senderDisplayName.trim().charAt(0).toUpperCase() || "F";
 
@@ -1065,6 +1088,7 @@ export default function ChatWorkspace({
     }
 
     const src =
+      m.attachmentData ||
       m.mediaUrl ||
       (m.type !== "text" && m.type !== "sticker" ? m.text : "");
 
@@ -1092,11 +1116,20 @@ export default function ChatWorkspace({
 
     if (m.type === "sketch") {
       return src ? (
-        <img
-          src={src}
-          alt="Sketch"
-          className="rounded-xl max-h-72 w-auto max-w-full object-contain bg-white"
-        />
+        <button
+          type="button"
+          onClick={() =>
+            setShowcaseSketch({ ...m, senderName: senderDisplayName })
+          }
+          className="block text-left cursor-pointer group/sketch"
+          title="Open 90% Sketch View"
+        >
+          <img
+            src={src}
+            alt="Sketch"
+            className="rounded-xl max-h-72 w-auto max-w-full object-contain bg-white group-hover/sketch:opacity-95 transition"
+          />
+        </button>
       ) : (
         <span className="text-xs italic opacity-80">Sketch unavailable</span>
       );
@@ -1167,6 +1200,128 @@ export default function ChatWorkspace({
 
   return (
     <div className="flex-1 flex min-h-0 bg-[#070b14] relative">
+      {/* 10-Second Auto-Shown Reply Showcase Card on Sender's Screen */}
+      {autoReplyBanner && (
+        <div className="fixed top-4 right-4 left-4 sm:left-auto sm:w-96 z-50 rounded-2xl bg-gradient-to-br from-slate-900/95 via-indigo-950/95 to-slate-900/95 border border-violet-400/40 shadow-2xl overflow-hidden backdrop-blur-xl">
+          <div className="p-3.5 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-violet-300">
+                <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                <span>Reply from {autoReplyBanner.senderName}</span>
+                <span className="px-1.5 py-0.5 rounded-full bg-white/10 text-[10px] text-white">
+                  {replyCountdown}s
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAutoReplyBanner(null)}
+                title="Cut"
+                className="p-1 rounded-full bg-white/10 hover:bg-rose-500/80 text-white cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {autoReplyBanner.replyTo && (
+              <p className="text-[11px] text-slate-400 truncate border-l-2 border-violet-400 pl-2">
+                In reply to: {autoReplyBanner.replyTo.text}
+              </p>
+            )}
+
+            <p className="text-sm text-white break-words">
+              {autoReplyBanner.text || "Sent a media reply"}
+            </p>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setAutoReplyBanner(null)}
+                className="px-3 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-xs text-slate-200 cursor-pointer"
+              >
+                Cut
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setReplyTarget(autoReplyBanner);
+                  setAutoReplyBanner(null);
+                }}
+                className="px-3 py-1 rounded-lg bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white cursor-pointer"
+              >
+                Reply
+              </button>
+            </div>
+          </div>
+          <div className="h-1 w-full bg-white/10">
+            <div
+              className="h-full bg-gradient-to-r from-violet-400 to-fuchsia-400 transition-all duration-1000"
+              style={{ width: `${(replyCountdown / 10) * 100}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* 90% Screen Sketch Showcase Modal (Top Cut, Bottom Reply) */}
+      {showcaseSketch && (
+        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-3">
+          <div className="h-[90vh] w-[90vw] max-w-3xl rounded-2xl bg-slate-950 border border-white/15 shadow-2xl flex flex-col justify-between overflow-hidden">
+            {/* Top Bar: Cut Option */}
+            <div className="px-4 py-3 bg-slate-900/95 border-b border-white/10 flex items-center justify-between gap-2 shrink-0">
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-white truncate">
+                  Sketch from {showcaseSketch.senderName || "Friend"}
+                </p>
+                <p className="text-[11px] text-slate-400">
+                  90% Live Sketch Stage
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowcaseSketch(null);
+                  setShowcaseReplyText("");
+                }}
+                className="px-3 py-1.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/35 text-rose-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+                <span>Cut</span>
+              </button>
+            </div>
+
+            {/* Center Sketch Stage */}
+            <div className="flex-1 min-h-0 flex items-center justify-center p-3 sm:p-5 bg-[#070b14]">
+              <img
+                src={showcaseSketch.attachmentData || showcaseSketch.mediaUrl}
+                alt="Sketch Showcase"
+                className="max-h-full max-w-full rounded-xl object-contain bg-white shadow-xl"
+              />
+            </div>
+
+            {/* Bottom Bar: Reply Option */}
+            <form
+              onSubmit={handleShowcaseReplySubmit}
+              className="px-3 sm:px-4 py-3 bg-slate-900/95 border-t border-white/10 flex items-center gap-2 shrink-0"
+            >
+              <input
+                type="text"
+                value={showcaseReplyText}
+                onChange={(e) => setShowcaseReplyText(e.target.value)}
+                placeholder={`Reply to ${showcaseSketch.senderName || "friend"}'s sketch...`}
+                className="flex-1 min-w-0 px-4 py-2.5 rounded-full bg-slate-800 border border-white/10 focus:border-violet-500 focus:outline-none text-sm text-white placeholder-slate-400"
+              />
+              <button
+                type="submit"
+                disabled={!showcaseReplyText.trim() || sending}
+                className="px-4 py-2.5 rounded-full bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 disabled:opacity-40 text-white text-sm font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
+              >
+                <CornerUpLeft className="w-4 h-4" />
+                <span>Reply</span>
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Desktop Specific Chat Sidebar */}
       <aside className="hidden md:flex w-80 flex-col bg-slate-900/60 border-r border-white/10 shrink-0">
         <div className="p-4 border-b border-white/10 flex items-center justify-between">
@@ -1198,37 +1353,91 @@ export default function ChatWorkspace({
             sortedFriends.map((f) => {
               const fId = normalizeId(f.id || f._id);
               const isSelected = activeFriendId === fId;
+              const isChatMenuOpen = openChatMenuFriendId === fId;
+
               return (
-                <button
+                <div
                   key={fId}
-                  type="button"
-                  onClick={() => selectSpecificChat(f)}
-                  className={`w-full px-4 py-3 flex items-center gap-3 text-left transition cursor-pointer ${
+                  data-chat-menu-container
+                  className={`relative px-4 py-3 flex items-center justify-between gap-2 transition ${
                     isSelected
                       ? "bg-violet-600/20 border-l-2 border-violet-400"
                       : "hover:bg-white/5"
                   }`}
                 >
-                  <div className="w-10 h-10 rounded-full bg-gradient-to-br from-violet-600 to-indigo-600 overflow-hidden flex items-center justify-center text-sm font-bold uppercase shrink-0">
-                    {f.profilePic ? (
-                      <img
-                        src={f.profilePic}
-                        alt={f.name}
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      f.name?.charAt(0)
-                    )}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <p className="text-sm font-semibold text-white truncate">
-                      {f.name}
-                    </p>
-                    <p className="text-xs text-slate-400 truncate">
-                      @{f.username}
-                    </p>
-                  </div>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => selectSpecificChat(f)}
+                    className="flex items-center gap-3 text-left flex-1 min-w-0 cursor-pointer"
+                  >
+                    <div className="w-10 h-10 rounded-full bg-gradient-to-br from-violet-600 to-indigo-600 overflow-hidden flex items-center justify-center text-sm font-bold uppercase shrink-0">
+                      {f.profilePic ? (
+                        <img
+                          src={f.profilePic}
+                          alt={f.name}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        f.name?.charAt(0)
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-semibold text-white truncate">
+                        {f.name}
+                      </p>
+                      <p className="text-xs text-slate-400 truncate">
+                        @{f.username}
+                      </p>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setOpenChatMenuFriendId((prev) =>
+                        prev === fId ? null : fId
+                      );
+                    }}
+                    title="Chat options"
+                    className="p-1.5 rounded-full text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer shrink-0"
+                  >
+                    <MoreVertical className="w-4 h-4" />
+                  </button>
+
+                  {isChatMenuOpen && (
+                    <div className="absolute right-3 top-12 z-30 w-44 rounded-xl bg-slate-900 border border-white/15 shadow-2xl py-1 text-xs">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDeletePrompt({
+                            kind: "chat",
+                            friend: f,
+                            mode: "me",
+                          })
+                        }
+                        className="w-full px-3 py-2 text-left text-slate-200 hover:bg-white/10 flex items-center gap-2 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 text-slate-400" />
+                        <span>Delete chat for me</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDeletePrompt({
+                            kind: "chat",
+                            friend: f,
+                            mode: "everyone",
+                          })
+                        }
+                        className="w-full px-3 py-2 text-left text-rose-300 hover:bg-rose-500/15 flex items-center gap-2 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+                        <span>Delete chat for everyone</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               );
             })
           )}
@@ -1271,32 +1480,51 @@ export default function ChatWorkspace({
               sortedFriends.map((f) => {
                 const fId = normalizeId(f.id || f._id);
                 return (
-                  <button
+                  <div
                     key={fId}
-                    type="button"
-                    onClick={() => selectSpecificChat(f)}
-                    className="w-full px-4 py-3.5 flex items-center gap-3 text-left hover:bg-white/5 active:bg-violet-600/20 transition cursor-pointer"
+                    className="px-4 py-3.5 flex items-center justify-between gap-2 hover:bg-white/5"
                   >
-                    <div className="w-11 h-11 rounded-full bg-gradient-to-br from-violet-600 to-indigo-600 overflow-hidden flex items-center justify-center text-sm font-bold uppercase shrink-0">
-                      {f.profilePic ? (
-                        <img
-                          src={f.profilePic}
-                          alt={f.name}
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        f.name?.charAt(0)
-                      )}
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <p className="text-base font-medium text-white truncate">
-                        {f.name}
-                      </p>
-                      <p className="text-xs text-violet-300 truncate">
-                        @{f.username}
-                      </p>
-                    </div>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => selectSpecificChat(f)}
+                      className="flex items-center gap-3 text-left flex-1 min-w-0 cursor-pointer"
+                    >
+                      <div className="w-11 h-11 rounded-full bg-gradient-to-br from-violet-600 to-indigo-600 overflow-hidden flex items-center justify-center text-sm font-bold uppercase shrink-0">
+                        {f.profilePic ? (
+                          <img
+                            src={f.profilePic}
+                            alt={f.name}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          f.name?.charAt(0)
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-base font-medium text-white truncate">
+                          {f.name}
+                        </p>
+                        <p className="text-xs text-violet-300 truncate">
+                          @{f.username}
+                        </p>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDeletePrompt({
+                          kind: "chat",
+                          friend: f,
+                          mode: "everyone",
+                        })
+                      }
+                      title="Delete chat for everyone"
+                      className="p-2 rounded-full text-rose-300 hover:bg-rose-500/15 cursor-pointer shrink-0"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
                 );
               })
             )}
@@ -1367,14 +1595,32 @@ export default function ChatWorkspace({
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={() => setMobileFriendPickerOpen(true)}
-                className="md:hidden px-3 py-1.5 rounded-full bg-slate-800/90 hover:bg-slate-700 border border-white/10 text-xs font-medium text-violet-300 flex items-center gap-1.5 shrink-0 cursor-pointer"
-              >
-                <Users className="w-3.5 h-3.5" />
-                <span>Chats</span>
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDeletePrompt({
+                      kind: "chat",
+                      friend: activeFriend,
+                      mode: "everyone",
+                    })
+                  }
+                  title="Delete chat for everyone"
+                  className="px-2.5 py-1.5 rounded-full bg-slate-800/90 hover:bg-rose-500/20 border border-white/10 text-xs font-medium text-rose-300 flex items-center gap-1 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Delete Chat</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setMobileFriendPickerOpen(true)}
+                  className="md:hidden px-3 py-1.5 rounded-full bg-slate-800/90 hover:bg-slate-700 border border-white/10 text-xs font-medium text-violet-300 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  <span>Chats</span>
+                </button>
+              </div>
             </div>
 
             {/* Messages Scrollable Area */}
@@ -1447,7 +1693,7 @@ export default function ChatWorkspace({
                                 prev === m.id ? null : m.id
                               )
                             }
-                            title="React with emoji"
+                            title="React with 4 emojis"
                             className={`p-1.5 rounded-full hover:bg-white/10 transition cursor-pointer ${
                               activeReactions.length > 0
                                 ? "text-rose-400"
@@ -1482,7 +1728,11 @@ export default function ChatWorkspace({
                               <button
                                 type="button"
                                 onClick={() =>
-                                  setDeletePrompt({ msg: m, mode: "me" })
+                                  setDeletePrompt({
+                                    kind: "message",
+                                    msg: m,
+                                    mode: "me",
+                                  })
                                 }
                                 className="w-full px-3 py-2 text-left text-slate-200 hover:bg-white/10 flex items-center gap-2 cursor-pointer"
                               >
@@ -1492,7 +1742,11 @@ export default function ChatWorkspace({
                               <button
                                 type="button"
                                 onClick={() =>
-                                  setDeletePrompt({ msg: m, mode: "everyone" })
+                                  setDeletePrompt({
+                                    kind: "message",
+                                    msg: m,
+                                    mode: "everyone",
+                                  })
                                 }
                                 className="w-full px-3 py-2 text-left text-rose-300 hover:bg-rose-500/15 flex items-center gap-2 cursor-pointer"
                               >
@@ -1564,7 +1818,7 @@ export default function ChatWorkspace({
                                 prev === m.id ? null : m.id
                               )
                             }
-                            title="React with emoji"
+                            title="React with 4 emojis"
                             className={`p-1.5 rounded-full hover:bg-white/10 transition cursor-pointer ${
                               activeReactions.length > 0
                                 ? "text-rose-400"
@@ -1599,7 +1853,11 @@ export default function ChatWorkspace({
                               <button
                                 type="button"
                                 onClick={() =>
-                                  setDeletePrompt({ msg: m, mode: "me" })
+                                  setDeletePrompt({
+                                    kind: "message",
+                                    msg: m,
+                                    mode: "me",
+                                  })
                                 }
                                 className="w-full px-3 py-2 text-left text-slate-200 hover:bg-white/10 flex items-center gap-2 cursor-pointer"
                               >
@@ -1617,6 +1875,7 @@ export default function ChatWorkspace({
               <div ref={messagesEndRef} />
             </div>
 
+            {/* Reply Preview Bar */}
             {replyTarget && (
               <div className="px-3 sm:px-5 py-2 bg-slate-900/95 border-t border-white/10 flex items-center justify-between gap-3 shrink-0">
                 <div className="min-w-0 border-l-2 border-violet-400 pl-2.5">
@@ -1641,6 +1900,7 @@ export default function ChatWorkspace({
               </div>
             )}
 
+            {/* Bottom Input / Recording Bar */}
             {recording ? (
               <div className="px-3 sm:px-5 py-2.5 bg-slate-900/80 backdrop-blur-md border-t border-white/10 flex items-center justify-between gap-3 shrink-0">
                 <div className="flex items-center gap-2.5 min-w-0">
@@ -1794,16 +2054,25 @@ export default function ChatWorkspace({
         )}
       </section>
 
+      {/* Delete Confirmation Modal (Message or Specific Chat -> Me / Everyone) */}
       {deletePrompt && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-sm rounded-2xl bg-slate-900 border border-white/15 p-5 space-y-4 shadow-2xl">
             <h3 className="text-base font-semibold text-white">
-              {deletePrompt.mode === "everyone"
+              {deletePrompt.kind === "chat"
+                ? deletePrompt.mode === "everyone"
+                  ? "Delete this chat for everyone?"
+                  : "Delete this chat for me?"
+                : deletePrompt.mode === "everyone"
                 ? "Delete message for everyone?"
                 : "Delete message for me?"}
             </h3>
             <p className="text-xs text-slate-400 leading-relaxed">
-              {deletePrompt.mode === "everyone"
+              {deletePrompt.kind === "chat"
+                ? deletePrompt.mode === "everyone"
+                  ? "All messages in this specific chat will be deleted for both sides."
+                  : "This chat history will be cleared from your view."
+                : deletePrompt.mode === "everyone"
                 ? "This message will be removed for both you and your chat partner."
                 : "This message will only be hidden from your chat view."}
             </p>
@@ -1817,9 +2086,16 @@ export default function ChatWorkspace({
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  executeDeleteMessage(deletePrompt.msg, deletePrompt.mode)
-                }
+                onClick={() => {
+                  if (deletePrompt.kind === "chat") {
+                    executeDeleteSpecificChat(
+                      deletePrompt.friend,
+                      deletePrompt.mode
+                    );
+                  } else {
+                    executeDeleteMessage(deletePrompt.msg, deletePrompt.mode);
+                  }
+                }}
                 className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white cursor-pointer"
               >
                 Delete
@@ -1829,6 +2105,7 @@ export default function ChatWorkspace({
         </div>
       )}
 
+      {/* Modals */}
       {showSketchModal && (
         <SketchPadModal
           onClose={() => setShowSketchModal(false)}
