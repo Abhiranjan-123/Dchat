@@ -28,10 +28,47 @@ import {
   MoreVertical,
 } from "lucide-react";
 
+const REACTION_EMOJIS = ["❤️", "😂", "🔥", "👍"];
+
 const normalizeId = (val) => {
   if (!val) return "";
   if (typeof val === "object") return String(val._id || val.id || "");
   return String(val);
+};
+
+const normalizeReactions = (raw) => {
+  const map = {};
+  for (const e of REACTION_EMOJIS) {
+    map[e] = [];
+  }
+
+  if (
+    raw?.reactions &&
+    typeof raw.reactions === "object" &&
+    !Array.isArray(raw.reactions)
+  ) {
+    for (const [emoji, users] of Object.entries(raw.reactions)) {
+      if (Array.isArray(users)) {
+        map[emoji] = users.map(normalizeId).filter(Boolean);
+      }
+    }
+  } else if (Array.isArray(raw?.reactions)) {
+    for (const item of raw.reactions) {
+      const emoji = item?.emoji;
+      const uid = normalizeId(item?.userId || item?.user);
+      if (emoji && uid) {
+        if (!map[emoji]) map[emoji] = [];
+        if (!map[emoji].includes(uid)) map[emoji].push(uid);
+      }
+    }
+  }
+
+  if (Array.isArray(raw?.likes) && raw.likes.length > 0) {
+    const likeUsers = raw.likes.map(normalizeId).filter(Boolean);
+    map["❤️"] = Array.from(new Set([...(map["❤️"] || []), ...likeUsers]));
+  }
+
+  return map;
 };
 
 const normalizeMsg = (m) => {
@@ -65,11 +102,8 @@ const normalizeMsg = (m) => {
       }
     : null;
 
-  const likes = Array.isArray(m.likes)
-    ? m.likes.map(normalizeId).filter(Boolean)
-    : Array.isArray(m.likedBy)
-    ? m.likedBy.map(normalizeId).filter(Boolean)
-    : [];
+  const reactions = normalizeReactions(m);
+  const likes = reactions["❤️"] || [];
 
   const deletedFor = Array.isArray(m.deletedFor)
     ? m.deletedFor.map(normalizeId).filter(Boolean)
@@ -87,11 +121,87 @@ const normalizeMsg = (m) => {
     mediaUrl: resolvedMedia,
     duration: m.duration || 0,
     replyTo,
+    reactions,
     likes,
     deletedFor,
     deletedForEveryone: Boolean(m.deletedForEveryone || m.isDeletedEveryone),
     createdAt: m.createdAt || new Date().toISOString(),
   };
+};
+
+const getChatStorageKey = (uid1, uid2) => {
+  if (!uid1 || !uid2) return "";
+  const pair = [String(uid1), String(uid2)].sort().join("__");
+  return `dchat_history_${pair}`;
+};
+
+const readCachedMessages = (uid1, uid2) => {
+  if (typeof window === "undefined") return [];
+  const key = getChatStorageKey(uid1, uid2);
+  if (!key) return [];
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.map(normalizeMsg).filter(Boolean)
+      : [];
+  } catch {
+    return [];
+  }
+};
+
+const writeCachedMessages = (uid1, uid2, msgs) => {
+  if (typeof window === "undefined") return;
+  const key = getChatStorageKey(uid1, uid2);
+  if (!key) return;
+  try {
+    const trimmed = Array.isArray(msgs) ? msgs.slice(-150) : [];
+    window.localStorage.setItem(key, JSON.stringify(trimmed));
+  } catch {
+    // Ignore storage quota errors on large base64 media
+  }
+};
+
+const mergeMessageLists = (existingList, incomingList) => {
+  const byId = new Map();
+  for (const item of existingList || []) {
+    if (item?.id) byId.set(item.id, normalizeMsg(item));
+  }
+  for (const item of incomingList || []) {
+    if (!item?.id) continue;
+    const prev = byId.get(item.id);
+    const next = normalizeMsg(item);
+    if (!prev) {
+      byId.set(item.id, next);
+    } else {
+      const mergedReactions = {};
+      const allEmojis = new Set([
+        ...Object.keys(prev.reactions || {}),
+        ...Object.keys(next.reactions || {}),
+      ]);
+      for (const em of allEmojis) {
+        const pArr = prev.reactions?.[em] || [];
+        const nArr = next.reactions?.[em];
+        mergedReactions[em] = Array.isArray(nArr) ? nArr : pArr;
+      }
+      byId.set(item.id, {
+        ...prev,
+        ...next,
+        mediaUrl: next.mediaUrl || prev.mediaUrl,
+        reactions: mergedReactions,
+        likes: mergedReactions["❤️"] || next.likes || prev.likes || [],
+        deletedFor: Array.from(
+          new Set([...(prev.deletedFor || []), ...(next.deletedFor || [])])
+        ),
+        deletedForEveryone:
+          next.deletedForEveryone || prev.deletedForEveryone,
+      });
+    }
+  }
+  return Array.from(byId.values()).sort(
+    (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+  );
 };
 
 const extractMediaData = (input) => {
@@ -132,7 +242,8 @@ const getReplyPreviewLabel = (msg) => {
   if (msg.type === "video") return "Video";
   if (msg.type === "gif") return "GIF";
   if (msg.type === "sketch") return "Sketch";
-  if (msg.type === "sticker") return msg.text ? `Sticker ${msg.text}` : "Sticker";
+  if (msg.type === "sticker")
+    return msg.text ? `Sticker ${msg.text}` : "Sticker";
   return msg.text || "Photo";
 };
 
@@ -154,21 +265,16 @@ export default function ChatWorkspace({
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState("");
 
-  // Per-message action menu state
+  const [openReactionMsgId, setOpenReactionMsgId] = useState(null);
   const [openMenuMsgId, setOpenMenuMsgId] = useState(null);
-  // Delete confirmation modal state: { msg, mode: "me" | "everyone" }
   const [deletePrompt, setDeletePrompt] = useState(null);
 
-  // Voice recording state
   const [recording, setRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
 
-  // Mobile friend switcher overlay
   const [mobileFriendPickerOpen, setMobileFriendPickerOpen] = useState(false);
-  // Extra tools hidden behind `+` button
   const [toolsOpen, setToolsOpen] = useState(false);
 
-  // Modals
   const [showSketchModal, setShowSketchModal] = useState(false);
   const [showCameraModal, setShowCameraModal] = useState(false);
   const [showStickerModal, setShowStickerModal] = useState(false);
@@ -197,7 +303,11 @@ export default function ChatWorkspace({
     recordSecondsRef.current = recordSeconds;
   }, [recordSeconds]);
 
-  // Specific chat selection sync (supports external selectedFriend prop or friend list fallback)
+  useEffect(() => {
+    if (!currentUserId || !activeFriendId) return;
+    writeCachedMessages(currentUserId, activeFriendId, messages);
+  }, [currentUserId, activeFriendId, messages]);
+
   useEffect(() => {
     const externalId = normalizeId(selectedFriend?.id || selectedFriend?._id);
     if (externalId) {
@@ -226,6 +336,7 @@ export default function ChatWorkspace({
       setActiveFriend(friendObj);
       setMobileFriendPickerOpen(false);
       setOpenMenuMsgId(null);
+      setOpenReactionMsgId(null);
       setReplyTarget(null);
       onSelectFriend?.(friendObj);
     },
@@ -235,13 +346,16 @@ export default function ChatWorkspace({
   useEffect(() => {
     setReplyTarget(null);
     setOpenMenuMsgId(null);
+    setOpenReactionMsgId(null);
   }, [activeFriendId]);
 
   const shouldHideForMe = useCallback(
     (msg) => {
       if (!msg || !currentUserId) return false;
       if (hiddenIdsRef.current.has(msg.id)) return true;
-      return Array.isArray(msg.deletedFor) && msg.deletedFor.includes(currentUserId);
+      return (
+        Array.isArray(msg.deletedFor) && msg.deletedFor.includes(currentUserId)
+      );
     },
     [currentUserId]
   );
@@ -249,27 +363,9 @@ export default function ChatWorkspace({
   const upsertMessage = useCallback((rawMsg) => {
     const msg = normalizeMsg(rawMsg);
     if (!msg) return;
-    setMessages((prev) => {
-      const idx = prev.findIndex((item) => item.id && msg.id && item.id === msg.id);
-      if (idx !== -1) {
-        const next = [...prev];
-        next[idx] = {
-          ...next[idx],
-          ...msg,
-          likes: msg.likes?.length ? msg.likes : next[idx].likes || [],
-          deletedFor: Array.from(
-            new Set([...(next[idx].deletedFor || []), ...(msg.deletedFor || [])])
-          ),
-          deletedForEveryone:
-            msg.deletedForEveryone || next[idx].deletedForEveryone,
-        };
-        return next;
-      }
-      return [...prev, msg];
-    });
+    setMessages((prev) => mergeMessageLists(prev, [msg]));
   }, []);
 
-  // Connect Socket.io
   useEffect(() => {
     if (!currentUserId) return;
 
@@ -295,14 +391,27 @@ export default function ChatWorkspace({
       const msg = normalizeMsg(raw);
       if (!msg) return;
 
+      const peerId =
+        msg.senderId === currentUserId ? msg.receiverId : msg.senderId;
+      if (peerId) {
+        const prevPeerCache = readCachedMessages(currentUserId, peerId);
+        writeCachedMessages(
+          currentUserId,
+          peerId,
+          mergeMessageLists(prevPeerCache, [msg])
+        );
+      }
+
       const currentFriend = activeFriendRef.current;
       const currentFriendId = normalizeId(
         currentFriend?.id || currentFriend?._id
       );
       const isCurrentChat =
         currentFriendId &&
-        ((msg.senderId === currentUserId && msg.receiverId === currentFriendId) ||
-          (msg.senderId === currentFriendId && msg.receiverId === currentUserId));
+        ((msg.senderId === currentUserId &&
+          msg.receiverId === currentFriendId) ||
+          (msg.senderId === currentFriendId &&
+            msg.receiverId === currentUserId));
 
       if (isCurrentChat) {
         upsertMessage(msg);
@@ -339,22 +448,37 @@ export default function ChatWorkspace({
     const handleMessageLiked = (data) => {
       const msgId = normalizeId(data?.messageId || data?.id || data?._id);
       if (!msgId) return;
-      const likesList = Array.isArray(data?.likes)
-        ? data.likes.map(normalizeId).filter(Boolean)
-        : null;
+      const emoji = data?.emoji || "❤️";
+      const actorId = normalizeId(data?.userId);
+      const incomingReactions =
+        data?.reactions && typeof data.reactions === "object"
+          ? normalizeReactions({ reactions: data.reactions })
+          : null;
 
       setMessages((prev) =>
         prev.map((m) => {
           if (m.id !== msgId) return m;
-          if (likesList) return { ...m, likes: likesList };
-          const actorId = normalizeId(data?.userId);
+          if (incomingReactions) {
+            return {
+              ...m,
+              reactions: incomingReactions,
+              likes: incomingReactions["❤️"] || [],
+            };
+          }
           if (!actorId) return m;
-          const exists = m.likes.includes(actorId);
+          const currentList = m.reactions?.[emoji] || [];
+          const exists = currentList.includes(actorId);
+          const updatedList = exists
+            ? currentList.filter((id) => id !== actorId)
+            : [...currentList, actorId];
+          const updatedReactions = {
+            ...(m.reactions || {}),
+            [emoji]: updatedList,
+          };
           return {
             ...m,
-            likes: exists
-              ? m.likes.filter((id) => id !== actorId)
-              : [...m.likes, actorId],
+            reactions: updatedReactions,
+            likes: updatedReactions["❤️"] || [],
           };
         })
       );
@@ -416,9 +540,15 @@ export default function ChatWorkspace({
           `${API_BASE_URL}/messages/${currentUserId}/${activeFriendId}`
         );
         const list = Array.isArray(data) ? data : data.messages || [];
-        setMessages(list.map(normalizeMsg).filter(Boolean));
+        const normalized = list.map(normalizeMsg).filter(Boolean);
+        setMessages((prev) => mergeMessageLists(prev, normalized));
       } catch {
-        if (showLoader) setMessages([]);
+        const cached = readCachedMessages(currentUserId, activeFriendId);
+        if (cached.length > 0) {
+          setMessages((prev) => mergeMessageLists(prev, cached));
+        } else if (showLoader) {
+          setMessages([]);
+        }
       } finally {
         if (showLoader) setLoadingMsgs(false);
       }
@@ -428,8 +558,10 @@ export default function ChatWorkspace({
 
   useEffect(() => {
     setSendError("");
-    fetchMessages(true);
-  }, [fetchMessages]);
+    const cached = readCachedMessages(currentUserId, activeFriendId);
+    setMessages(cached);
+    fetchMessages(cached.length === 0);
+  }, [currentUserId, activeFriendId, fetchMessages]);
 
   useEffect(() => {
     if (!currentUserId || !activeFriendId) return;
@@ -450,6 +582,7 @@ export default function ChatWorkspace({
       }
       if (!e.target.closest?.("[data-msg-menu-container]")) {
         setOpenMenuMsgId(null);
+        setOpenReactionMsgId(null);
       }
     };
     document.addEventListener("mousedown", handleOutside);
@@ -603,20 +736,29 @@ export default function ChatWorkspace({
     ]
   );
 
-  // Like / Unlike toggle
-  const handleToggleLike = useCallback(
-    async (msg) => {
+  const handleToggleEmojiReaction = useCallback(
+    async (msg, emoji = "❤️") => {
       if (!msg?.id || !currentUserId || msg.deletedForEveryone) return;
+      setOpenReactionMsgId(null);
       setOpenMenuMsgId(null);
 
-      const alreadyLiked = (msg.likes || []).includes(currentUserId);
-      const optimisticLikes = alreadyLiked
-        ? msg.likes.filter((id) => id !== currentUserId)
-        : [...(msg.likes || []), currentUserId];
+      const currentUsers = msg.reactions?.[emoji] || [];
+      const alreadyReacted = currentUsers.includes(currentUserId);
+      const updatedEmojiUsers = alreadyReacted
+        ? currentUsers.filter((id) => id !== currentUserId)
+        : [...currentUsers, currentUserId];
+
+      const nextReactions = {
+        ...(msg.reactions || {}),
+        [emoji]: updatedEmojiUsers,
+      };
+      const nextLikes = nextReactions["❤️"] || [];
 
       setMessages((prev) =>
         prev.map((item) =>
-          item.id === msg.id ? { ...item, likes: optimisticLikes } : item
+          item.id === msg.id
+            ? { ...item, reactions: nextReactions, likes: nextLikes }
+            : item
         )
       );
 
@@ -624,36 +766,45 @@ export default function ChatWorkspace({
         messageId: msg.id,
         userId: currentUserId,
         receiverId: activeFriendId,
-        likes: optimisticLikes,
+        emoji,
+        reactions: nextReactions,
+        likes: nextLikes,
       });
 
       try {
         const { data } = await axios.post(
           `${API_BASE_URL}/messages/${msg.id}/like`,
-          { userId: currentUserId }
+          { userId: currentUserId, emoji }
         );
-        if (Array.isArray(data?.likes)) {
-          const normalizedLikes = data.likes.map(normalizeId).filter(Boolean);
+        if (data?.reactions || Array.isArray(data?.likes)) {
+          const synced = normalizeReactions(data);
           setMessages((prev) =>
             prev.map((item) =>
-              item.id === msg.id ? { ...item, likes: normalizedLikes } : item
+              item.id === msg.id
+                ? {
+                    ...item,
+                    reactions: synced,
+                    likes: synced["❤️"] || [],
+                  }
+                : item
             )
           );
           socketRef.current?.emit("message_liked", {
             messageId: msg.id,
             userId: currentUserId,
             receiverId: activeFriendId,
-            likes: normalizedLikes,
+            emoji,
+            reactions: synced,
+            likes: synced["❤️"] || [],
           });
         }
       } catch {
-        // Optimistic update remains active if endpoint is optional
+        // Optimistic emoji reaction remains active
       }
     },
     [currentUserId, activeFriendId]
   );
 
-  // Delete message ("me" = Delete for me, "everyone" = Delete for everyone)
   const executeDeleteMessage = useCallback(
     async (msg, mode = "me") => {
       if (!msg?.id || !currentUserId) return;
@@ -685,7 +836,11 @@ export default function ChatWorkspace({
 
         try {
           await axios.delete(`${API_BASE_URL}/messages/${msg.id}`, {
-            data: { userId: currentUserId, scope: "everyone", forEveryone: true },
+            data: {
+              userId: currentUserId,
+              scope: "everyone",
+              forEveryone: true,
+            },
           });
         } catch {
           // Keep UI updated
@@ -710,7 +865,9 @@ export default function ChatWorkspace({
     (sketchInput) => {
       const dataUrl = extractMediaData(sketchInput);
       if (!dataUrl) {
-        setSendError("Sketch could not be exported. Please draw and try again.");
+        setSendError(
+          "Sketch could not be exported. Please draw and try again."
+        );
         return;
       }
       setShowSketchModal(false);
@@ -981,6 +1138,33 @@ export default function ChatWorkspace({
     return <span>{m.text}</span>;
   };
 
+  const renderEmojiPickerPopover = (m, alignClass = "right-0") => {
+    if (openReactionMsgId !== m.id) return null;
+    return (
+      <div
+        className={`absolute bottom-8 ${alignClass} z-30 flex items-center gap-1 px-2 py-1.5 rounded-full bg-slate-900/95 border border-white/15 shadow-2xl`}
+      >
+        {REACTION_EMOJIS.map((emoji) => {
+          const active = (m.reactions?.[emoji] || []).includes(currentUserId);
+          return (
+            <button
+              key={emoji}
+              type="button"
+              onClick={() => handleToggleEmojiReaction(m, emoji)}
+              className={`w-7 h-7 rounded-full flex items-center justify-center text-sm transition cursor-pointer ${
+                active
+                  ? "bg-violet-600/40 ring-1 ring-violet-400 scale-110"
+                  : "hover:bg-white/10"
+              }`}
+            >
+              {emoji}
+            </button>
+          );
+        })}
+      </div>
+    );
+  };
+
   return (
     <div className="flex-1 flex min-h-0 bg-[#070b14] relative">
       {/* Desktop Specific Chat Sidebar */}
@@ -1220,8 +1404,9 @@ export default function ChatWorkspace({
               ) : (
                 visibleMessages.map((m, idx) => {
                   const isMine = m.senderId === currentUserId;
-                  const isLiked = (m.likes || []).includes(currentUserId);
-                  const likeCount = (m.likes || []).length;
+                  const activeReactions = REACTION_EMOJIS.filter(
+                    (em) => (m.reactions?.[em] || []).length > 0
+                  );
                   const isMenuOpen = openMenuMsgId === m.id;
 
                   return (
@@ -1248,23 +1433,28 @@ export default function ChatWorkspace({
                         </div>
                       )}
 
-                      {/* Quick actions on left for sent messages */}
                       {isMine && !m.deletedForEveryone && (
                         <div
                           data-msg-menu-container
                           className="relative flex items-center gap-0.5 opacity-80 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition shrink-0"
                         >
+                          {renderEmojiPickerPopover(m, "right-0")}
+
                           <button
                             type="button"
-                            onClick={() => handleToggleLike(m)}
-                            title={isLiked ? "Unlike" : "Like"}
+                            onClick={() =>
+                              setOpenReactionMsgId((prev) =>
+                                prev === m.id ? null : m.id
+                              )
+                            }
+                            title="React with emoji"
                             className={`p-1.5 rounded-full hover:bg-white/10 transition cursor-pointer ${
-                              isLiked ? "text-rose-500" : "text-slate-400 hover:text-white"
+                              activeReactions.length > 0
+                                ? "text-rose-400"
+                                : "text-slate-400 hover:text-white"
                             }`}
                           >
-                            <Heart
-                              className={`w-3.5 h-3.5 ${isLiked ? "fill-current" : ""}`}
-                            />
+                            <Heart className="w-3.5 h-3.5" />
                           </button>
                           <button
                             type="button"
@@ -1314,11 +1504,11 @@ export default function ChatWorkspace({
                         </div>
                       )}
 
-                      {/* Message Bubble */}
                       <div className="relative max-w-[80%] sm:max-w-[65%]">
                         <div
                           onDoubleClick={() =>
-                            !m.deletedForEveryone && handleToggleLike(m)
+                            !m.deletedForEveryone &&
+                            handleToggleEmojiReaction(m, "❤️")
                           }
                           className={`rounded-2xl px-4 py-2.5 text-[15px] leading-relaxed break-words shadow-sm ${
                             m.deletedForEveryone
@@ -1333,40 +1523,55 @@ export default function ChatWorkspace({
                           {renderMessageBody(m)}
                         </div>
 
-                        {/* Like Badge */}
-                        {!m.deletedForEveryone && likeCount > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => handleToggleLike(m)}
-                            className={`mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border transition cursor-pointer ${
-                              isLiked
-                                ? "bg-rose-500/20 border-rose-500/40 text-rose-200"
-                                : "bg-slate-800/80 border-white/10 text-slate-300"
-                            }`}
-                          >
-                            <Heart className="w-3 h-3 fill-rose-500 text-rose-500" />
-                            <span>{likeCount}</span>
-                          </button>
+                        {!m.deletedForEveryone && activeReactions.length > 0 && (
+                          <div className="mt-1 flex flex-wrap items-center gap-1">
+                            {activeReactions.map((emoji) => {
+                              const users = m.reactions[emoji] || [];
+                              const iReacted = users.includes(currentUserId);
+                              return (
+                                <button
+                                  key={emoji}
+                                  type="button"
+                                  onClick={() =>
+                                    handleToggleEmojiReaction(m, emoji)
+                                  }
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border transition cursor-pointer ${
+                                    iReacted
+                                      ? "bg-violet-600/30 border-violet-400/50 text-white"
+                                      : "bg-slate-800/80 border-white/10 text-slate-300"
+                                  }`}
+                                >
+                                  <span>{emoji}</span>
+                                  <span>{users.length}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
                         )}
                       </div>
 
-                      {/* Quick actions on right for incoming messages */}
                       {!isMine && !m.deletedForEveryone && (
                         <div
                           data-msg-menu-container
                           className="relative flex items-center gap-0.5 opacity-80 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition shrink-0"
                         >
+                          {renderEmojiPickerPopover(m, "left-0")}
+
                           <button
                             type="button"
-                            onClick={() => handleToggleLike(m)}
-                            title={isLiked ? "Unlike" : "Like"}
+                            onClick={() =>
+                              setOpenReactionMsgId((prev) =>
+                                prev === m.id ? null : m.id
+                              )
+                            }
+                            title="React with emoji"
                             className={`p-1.5 rounded-full hover:bg-white/10 transition cursor-pointer ${
-                              isLiked ? "text-rose-500" : "text-slate-400 hover:text-white"
+                              activeReactions.length > 0
+                                ? "text-rose-400"
+                                : "text-slate-400 hover:text-white"
                             }`}
                           >
-                            <Heart
-                              className={`w-3.5 h-3.5 ${isLiked ? "fill-current" : ""}`}
-                            />
+                            <Heart className="w-3.5 h-3.5" />
                           </button>
                           <button
                             type="button"
@@ -1412,7 +1617,6 @@ export default function ChatWorkspace({
               <div ref={messagesEndRef} />
             </div>
 
-            {/* Reply Preview Bar */}
             {replyTarget && (
               <div className="px-3 sm:px-5 py-2 bg-slate-900/95 border-t border-white/10 flex items-center justify-between gap-3 shrink-0">
                 <div className="min-w-0 border-l-2 border-violet-400 pl-2.5">
@@ -1437,7 +1641,6 @@ export default function ChatWorkspace({
               </div>
             )}
 
-            {/* Bottom Input / Recording Bar */}
             {recording ? (
               <div className="px-3 sm:px-5 py-2.5 bg-slate-900/80 backdrop-blur-md border-t border-white/10 flex items-center justify-between gap-3 shrink-0">
                 <div className="flex items-center gap-2.5 min-w-0">
@@ -1591,7 +1794,6 @@ export default function ChatWorkspace({
         )}
       </section>
 
-      {/* Delete Confirmation Modal (Delete for me / Delete for everyone) */}
       {deletePrompt && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-sm rounded-2xl bg-slate-900 border border-white/15 p-5 space-y-4 shadow-2xl">
@@ -1627,10 +1829,10 @@ export default function ChatWorkspace({
         </div>
       )}
 
-      {/* Modals */}
       {showSketchModal && (
         <SketchPadModal
           onClose={() => setShowSketchModal(false)}
+          onSendSketch={handleSketchSend}
           onSend={handleSketchSend}
           onSave={handleSketchSend}
         />
