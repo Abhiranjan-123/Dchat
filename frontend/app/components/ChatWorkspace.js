@@ -15,6 +15,9 @@ import {
   Camera,
   Smile,
   Image as ImageIcon,
+  Film,
+  Mic,
+  Square,
   Users,
   MessageSquare,
   ChevronLeft,
@@ -23,6 +26,11 @@ import {
 
 const normalizeMsg = (m) => {
   if (!m) return null;
+  const rawType = (m.type || "text").toLowerCase();
+  const resolvedText = m.text ?? m.content ?? "";
+  const resolvedMedia =
+    m.mediaUrl || m.imageUrl || m.audioUrl || m.videoUrl || "";
+
   return {
     id:
       m.id ||
@@ -30,12 +38,24 @@ const normalizeMsg = (m) => {
       `${m.senderId || m.sender}-${Date.now()}-${Math.random()}`,
     senderId: m.senderId || m.sender?._id || m.sender,
     receiverId: m.receiverId || m.receiver?._id || m.receiver,
-    type: m.type || "text",
-    content: m.content ?? m.text ?? "",
-    mediaUrl: m.mediaUrl || m.imageUrl || "",
+    type: rawType,
+    text: resolvedText,
+    content: resolvedText,
+    mediaUrl: resolvedMedia,
+    duration: m.duration || 0,
     createdAt: m.createdAt || new Date().toISOString(),
   };
 };
+
+const formatDuration = (sec) => {
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+};
+
+const isGifUrlOrData = (val = "") =>
+  typeof val === "string" &&
+  (val.startsWith("data:image/gif") || /\.gif(\?|$)/i.test(val));
 
 export default function ChatWorkspace({
   user,
@@ -50,7 +70,11 @@ export default function ChatWorkspace({
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState("");
 
-  // Mobile: toggle friend switcher drawer only when user clicks Friends/Switch
+  // Voice recording state
+  const [recording, setRecording] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
+
+  // Mobile friend switcher overlay
   const [mobileFriendPickerOpen, setMobileFriendPickerOpen] = useState(false);
   // Extra tools hidden behind `+` button
   const [toolsOpen, setToolsOpen] = useState(false);
@@ -63,14 +87,24 @@ export default function ChatWorkspace({
   const socketRef = useRef(null);
   const messagesEndRef = useRef(null);
   const fileInputRef = useRef(null);
+  const videoInputRef = useRef(null);
   const toolsRef = useRef(null);
   const activeFriendRef = useRef(null);
+
+  const mediaRecorderRef = useRef(null);
+  const audioChunksRef = useRef([]);
+  const audioStreamRef = useRef(null);
+  const recordTimerRef = useRef(null);
+  const recordSecondsRef = useRef(0);
 
   useEffect(() => {
     activeFriendRef.current = activeFriend;
   }, [activeFriend]);
 
-  // Auto-select first friend when available
+  useEffect(() => {
+    recordSecondsRef.current = recordSeconds;
+  }, [recordSeconds]);
+
   useEffect(() => {
     if (!activeFriend && friends.length > 0) {
       setActiveFriend(friends[0]);
@@ -135,11 +169,17 @@ export default function ChatWorkspace({
           senderObj?.name || senderObj?.username || "New Message";
         const preview =
           msg.type === "text"
-            ? msg.content
+            ? msg.text
+            : msg.type === "audio" || msg.type === "voice"
+            ? "Sent a voice message"
+            : msg.type === "video"
+            ? "Sent a video"
+            : msg.type === "gif"
+            ? "Sent a GIF"
             : msg.type === "sketch"
             ? "Sent a sketch"
             : msg.type === "sticker"
-            ? `Sent a sticker ${msg.content || ""}`
+            ? `Sent a sticker ${msg.text || ""}`
             : "Sent a photo";
 
         if (!isCurrentChat || document.hidden) {
@@ -182,13 +222,11 @@ export default function ChatWorkspace({
     [user?.id, activeFriend?.id]
   );
 
-  // Fetch conversation messages
   useEffect(() => {
     setSendError("");
     fetchMessages(true);
   }, [fetchMessages]);
 
-  // Fallback sync in case websocket drops or misses an event
   useEffect(() => {
     if (!user?.id || !activeFriend?.id) return;
     const timer = setInterval(() => {
@@ -197,12 +235,10 @@ export default function ChatWorkspace({
     return () => clearInterval(timer);
   }, [user?.id, activeFriend?.id, fetchMessages]);
 
-  // Scroll to latest message
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages.length, activeFriend?.id]);
 
-  // Close `+` tools popover on outside click
   useEffect(() => {
     const handleOutside = (e) => {
       if (toolsRef.current && !toolsRef.current.contains(e.target)) {
@@ -213,46 +249,207 @@ export default function ChatWorkspace({
     return () => document.removeEventListener("mousedown", handleOutside);
   }, []);
 
-  const dispatchMessage = async ({
-    type = "text",
-    content = "",
-    mediaUrl = "",
-  }) => {
-    if (!user?.id || !activeFriend?.id) return;
-    if (type === "text" && !content.trim()) return;
+  const cleanupRecordingResources = useCallback(() => {
+    if (recordTimerRef.current) {
+      clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (audioStreamRef.current) {
+      audioStreamRef.current.getTracks().forEach((track) => track.stop());
+      audioStreamRef.current = null;
+    }
+    mediaRecorderRef.current = null;
+    audioChunksRef.current = [];
+    setRecording(false);
+    setRecordSeconds(0);
+    recordSecondsRef.current = 0;
+  }, []);
 
-    setSending(true);
+  useEffect(() => {
+    return () => {
+      if (recordTimerRef.current) clearInterval(recordTimerRef.current);
+      if (audioStreamRef.current) {
+        audioStreamRef.current.getTracks().forEach((track) => track.stop());
+      }
+    };
+  }, []);
+
+  const dispatchMessage = useCallback(
+    async ({ type = "text", content = "", mediaUrl = "", duration = 0 }) => {
+      if (!user?.id || !activeFriend?.id) return;
+      if (type === "text" && !content.trim()) return;
+      if (
+        (type === "audio" ||
+          type === "video" ||
+          type === "image" ||
+          type === "gif" ||
+          type === "sketch") &&
+        !mediaUrl
+      ) {
+        return;
+      }
+
+      setSending(true);
+      setSendError("");
+
+      const fallbackText =
+        type === "audio"
+          ? `Voice message (${formatDuration(duration)})`
+          : type === "video"
+          ? "Video"
+          : type === "gif"
+          ? "GIF"
+          : type === "sketch"
+          ? "Sketch"
+          : type === "sticker"
+          ? "Sticker"
+          : type === "image"
+          ? "Photo"
+          : "";
+
+      const finalText =
+        type === "text"
+          ? content.trim()
+          : (content || "").trim() || fallbackText;
+
+      const payload = {
+        senderId: user.id,
+        receiverId: activeFriend.id,
+        type,
+        text: finalText,
+        content: finalText,
+        mediaUrl,
+        duration,
+      };
+
+      try {
+        const { data } = await axios.post(
+          `${API_BASE_URL}/messages/send`,
+          payload
+        );
+        const savedRaw = data?.message || data?.data || data || payload;
+        const savedMsg = normalizeMsg({
+          ...payload,
+          ...savedRaw,
+          senderId: savedRaw.senderId || payload.senderId,
+          receiverId: savedRaw.receiverId || payload.receiverId,
+          text: savedRaw.text ?? savedRaw.content ?? payload.text,
+          content: savedRaw.content ?? savedRaw.text ?? payload.content,
+          mediaUrl: savedRaw.mediaUrl || payload.mediaUrl,
+        });
+
+        appendUniqueMessage(savedMsg);
+        socketRef.current?.emit("send_message", savedMsg);
+        if (type === "text") setText("");
+      } catch (err) {
+        const errMsg =
+          err?.response?.data?.message ||
+          err?.message ||
+          "Message send failed. Check backend connection.";
+        setSendError(errMsg);
+      } finally {
+        setSending(false);
+      }
+    },
+    [user?.id, activeFriend?.id, appendUniqueMessage]
+  );
+
+  const startVoiceRecording = async () => {
+    if (recording || sending || !activeFriend?.id) return;
     setSendError("");
+    setToolsOpen(false);
 
-    const payload = {
-      senderId: user.id,
-      receiverId: activeFriend.id,
-      type,
-      content: content.trim(),
-      mediaUrl,
+    if (
+      typeof window === "undefined" ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === "undefined"
+    ) {
+      setSendError("Voice recording is not supported on this browser.");
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      audioStreamRef.current = stream;
+      audioChunksRef.current = [];
+
+      const recorder = new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) {
+          audioChunksRef.current.push(event.data);
+        }
+      };
+
+      recorder.start();
+      setRecording(true);
+      setRecordSeconds(0);
+      recordSecondsRef.current = 0;
+
+      recordTimerRef.current = setInterval(() => {
+        setRecordSeconds((prev) => {
+          const next = prev + 1;
+          recordSecondsRef.current = next;
+          return next;
+        });
+      }, 1000);
+    } catch {
+      cleanupRecordingResources();
+      setSendError("Microphone permission denied or unavailable.");
+    }
+  };
+
+  const cancelVoiceRecording = () => {
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== "inactive") {
+      recorder.onstop = null;
+      try {
+        recorder.stop();
+      } catch {
+        // ignore stop error
+      }
+    }
+    cleanupRecordingResources();
+  };
+
+  const sendVoiceRecording = () => {
+    const recorder = mediaRecorderRef.current;
+    const finalDuration = recordSecondsRef.current || 1;
+
+    if (!recorder) {
+      cleanupRecordingResources();
+      return;
+    }
+
+    recorder.onstop = () => {
+      const mimeType = recorder.mimeType || "audio/webm";
+      const blob = new Blob(audioChunksRef.current, { type: mimeType });
+      cleanupRecordingResources();
+
+      if (blob.size === 0) {
+        setSendError("Empty voice recording. Please try again.");
+        return;
+      }
+
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === "string") {
+          dispatchMessage({
+            type: "audio",
+            content: `Voice message (${formatDuration(finalDuration)})`,
+            mediaUrl: reader.result,
+            duration: finalDuration,
+          });
+        }
+      };
+      reader.readAsDataURL(blob);
     };
 
     try {
-      const { data } = await axios.post(`${API_BASE_URL}/messages/send`, payload);
-      const savedRaw = data?.message || data?.data || data || payload;
-      const savedMsg = normalizeMsg({
-        ...payload,
-        ...savedRaw,
-        senderId: savedRaw.senderId || payload.senderId,
-        receiverId: savedRaw.receiverId || payload.receiverId,
-      });
-
-      appendUniqueMessage(savedMsg);
-      socketRef.current?.emit("send_message", savedMsg);
-      if (type === "text") setText("");
-    } catch (err) {
-      const errMsg =
-        err?.response?.data?.message ||
-        err?.message ||
-        "Message send failed. Check backend connection.";
-      setSendError(errMsg);
-    } finally {
-      setSending(false);
+      recorder.stop();
+    } catch {
+      cleanupRecordingResources();
     }
   };
 
@@ -262,13 +459,38 @@ export default function ChatWorkspace({
     dispatchMessage({ type: "text", content: text });
   };
 
-  const handleFileUpload = (e) => {
+  const handleImageOrGifUpload = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const isGif =
+      file.type === "image/gif" || /\.gif$/i.test(file.name || "");
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        dispatchMessage({
+          type: isGif ? "gif" : "image",
+          content: isGif ? "GIF" : "Photo",
+          mediaUrl: reader.result,
+        });
+      }
+    };
+    reader.readAsDataURL(file);
+    e.target.value = "";
+    setToolsOpen(false);
+  };
+
+  const handleVideoUpload = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === "string") {
-        dispatchMessage({ type: "image", mediaUrl: reader.result });
+        dispatchMessage({
+          type: "video",
+          content: "Video",
+          mediaUrl: reader.result,
+        });
       }
     };
     reader.readAsDataURL(file);
@@ -278,9 +500,81 @@ export default function ChatWorkspace({
 
   const sortedFriends = useMemo(() => friends, [friends]);
 
+  const renderMessageBody = (m) => {
+    const src =
+      m.mediaUrl ||
+      (m.type !== "text" && m.type !== "sticker" ? m.text : "");
+
+    if (m.type === "video") {
+      return (
+        <video
+          controls
+          playsInline
+          preload="metadata"
+          src={src}
+          className="rounded-xl max-h-72 w-auto max-w-full bg-black"
+        />
+      );
+    }
+
+    if (m.type === "gif" || isGifUrlOrData(src)) {
+      return (
+        <img
+          src={src}
+          alt="GIF"
+          className="rounded-xl max-h-72 w-auto object-contain"
+        />
+      );
+    }
+
+    if (m.type === "image" || m.type === "sketch") {
+      return (
+        <img
+          src={src}
+          alt={m.type}
+          className="rounded-xl max-h-72 w-auto object-contain"
+        />
+      );
+    }
+
+    if (m.type === "audio" || m.type === "voice") {
+      return (
+        <div className="flex flex-col gap-1 min-w-[210px] max-w-full">
+          <audio
+            controls
+            preload="metadata"
+            src={src}
+            className="w-full h-9"
+          />
+          {m.duration > 0 && (
+            <span className="text-[11px] opacity-80">
+              {formatDuration(m.duration)}
+            </span>
+          )}
+        </div>
+      );
+    }
+
+    if (m.type === "sticker") {
+      const val = m.text || "";
+      if (val.startsWith("data:") || val.startsWith("http")) {
+        return (
+          <img
+            src={val}
+            alt="Sticker"
+            className="w-28 h-28 object-contain"
+          />
+        );
+      }
+      return <span className="text-4xl leading-none block">{val}</span>;
+    }
+
+    return <span>{m.text}</span>;
+  };
+
   return (
     <div className="flex-1 flex min-h-0 bg-[#070b14] relative">
-      {/* Desktop Sidebar (Hidden on Phone View so phone chat stays clean & spacious) */}
+      {/* Desktop Sidebar */}
       <aside className="hidden md:flex w-80 flex-col bg-slate-900/60 border-r border-white/10 shrink-0">
         <div className="p-4 border-b border-white/10 flex items-center justify-between">
           <h2 className="text-sm font-semibold tracking-wide text-slate-200 uppercase">
@@ -347,7 +641,7 @@ export default function ChatWorkspace({
         </div>
       </aside>
 
-      {/* Mobile Friend Switcher Overlay (Opens only when user taps Friends button in chat header) */}
+      {/* Mobile Friend Switcher Overlay */}
       {mobileFriendPickerOpen && (
         <div className="md:hidden fixed inset-0 z-40 bg-black/75 backdrop-blur-sm flex flex-col">
           <div className="h-14 px-4 bg-slate-900 border-b border-white/10 flex items-center justify-between">
@@ -445,7 +739,7 @@ export default function ChatWorkspace({
           </div>
         ) : (
           <>
-            {/* Compact Chat Top Bar (No cluttered Manage bar on phone) */}
+            {/* Compact Chat Top Bar */}
             <div className="h-14 px-3 sm:px-5 bg-slate-900/65 backdrop-blur-md border-b border-white/10 flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2.5 min-w-0">
                 <button
@@ -479,7 +773,6 @@ export default function ChatWorkspace({
                 </div>
               </div>
 
-              {/* Single clean Friends switcher button on mobile */}
               <button
                 type="button"
                 onClick={() => setMobileFriendPickerOpen(true)}
@@ -490,7 +783,7 @@ export default function ChatWorkspace({
               </button>
             </div>
 
-            {/* Messages Scrollable Area (Full width on phone with readable typography) */}
+            {/* Messages Scrollable Area */}
             <div className="flex-1 overflow-y-auto px-3 sm:px-6 py-4 space-y-3">
               {sendError && (
                 <div className="px-3.5 py-2 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-200 flex items-center justify-between gap-2">
@@ -529,19 +822,7 @@ export default function ChatWorkspace({
                             : "bg-slate-800/90 border border-white/10 text-slate-100 rounded-bl-sm"
                         }`}
                       >
-                        {m.type === "image" || m.type === "sketch" ? (
-                          <img
-                            src={m.mediaUrl || m.content}
-                            alt={m.type}
-                            className="rounded-xl max-h-72 w-auto object-contain"
-                          />
-                        ) : m.type === "sticker" ? (
-                          <span className="text-4xl leading-none block">
-                            {m.content}
-                          </span>
-                        ) : (
-                          <span>{m.content}</span>
-                        )}
+                        {renderMessageBody(m)}
                       </div>
                     </div>
                   );
@@ -550,14 +831,35 @@ export default function ChatWorkspace({
               <div ref={messagesEndRef} />
             </div>
 
-            {/* Bottom Composer: Message Input + Send + `+` behind which extra tools live */}
+            {/* Bottom Composer */}
             <div
               ref={toolsRef}
               className="p-2.5 sm:px-5 sm:py-3.5 bg-slate-900/85 backdrop-blur-xl border-t border-white/10 relative shrink-0"
             >
-              {/* Pop-over menu behind `+` icon */}
-              {toolsOpen && (
-                <div className="mb-2.5 p-2 bg-slate-900/95 border border-white/15 rounded-2xl shadow-2xl flex items-center justify-around sm:justify-start sm:gap-2">
+              {/* Pop-over menu behind `+` icon: Voice, GIF/Sticker, Sketch, Snap, Photo/GIF, Video */}
+              {toolsOpen && !recording && (
+                <div className="mb-2.5 p-2 bg-slate-900/95 border border-white/15 rounded-2xl shadow-2xl flex items-center justify-around sm:justify-start sm:gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={startVoiceRecording}
+                    className="flex flex-col sm:flex-row items-center gap-1.5 px-3 py-2 rounded-xl hover:bg-white/10 text-xs sm:text-sm font-medium text-slate-200 cursor-pointer"
+                  >
+                    <Mic className="w-4 h-4 text-rose-400" />
+                    <span>Voice</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setToolsOpen(false);
+                      setShowStickerModal(true);
+                    }}
+                    className="flex flex-col sm:flex-row items-center gap-1.5 px-3 py-2 rounded-xl hover:bg-white/10 text-xs sm:text-sm font-medium text-slate-200 cursor-pointer"
+                  >
+                    <Smile className="w-4 h-4 text-amber-400" />
+                    <span>GIF / Sticker</span>
+                  </button>
+
                   <button
                     type="button"
                     onClick={() => {
@@ -584,23 +886,20 @@ export default function ChatWorkspace({
 
                   <button
                     type="button"
-                    onClick={() => {
-                      setToolsOpen(false);
-                      setShowStickerModal(true);
-                    }}
-                    className="flex flex-col sm:flex-row items-center gap-1.5 px-3 py-2 rounded-xl hover:bg-white/10 text-xs sm:text-sm font-medium text-slate-200 cursor-pointer"
-                  >
-                    <Smile className="w-4 h-4 text-amber-400" />
-                    <span>Sticker</span>
-                  </button>
-
-                  <button
-                    type="button"
                     onClick={() => fileInputRef.current?.click()}
                     className="flex flex-col sm:flex-row items-center gap-1.5 px-3 py-2 rounded-xl hover:bg-white/10 text-xs sm:text-sm font-medium text-slate-200 cursor-pointer"
                   >
                     <ImageIcon className="w-4 h-4 text-sky-400" />
-                    <span>Photo</span>
+                    <span>Photo / GIF</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => videoInputRef.current?.click()}
+                    className="flex flex-col sm:flex-row items-center gap-1.5 px-3 py-2 rounded-xl hover:bg-white/10 text-xs sm:text-sm font-medium text-slate-200 cursor-pointer"
+                  >
+                    <Film className="w-4 h-4 text-fuchsia-400" />
+                    <span>Video</span>
                   </button>
                 </div>
               )}
@@ -608,49 +907,93 @@ export default function ChatWorkspace({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/*"
-                onChange={handleFileUpload}
+                accept="image/*,image/gif"
+                onChange={handleImageOrGifUpload}
                 className="hidden"
               />
 
-              <form
-                onSubmit={handleSendText}
-                className="flex items-center gap-2 w-full"
-              >
-                <button
-                  type="button"
-                  onClick={() => setToolsOpen((prev) => !prev)}
-                  aria-label="More options"
-                  className={`w-10 h-10 rounded-full border flex items-center justify-center shrink-0 transition cursor-pointer ${
-                    toolsOpen
-                      ? "bg-violet-600/25 border-violet-400 text-violet-300"
-                      : "bg-slate-800/90 border-white/10 text-slate-300 hover:text-white"
-                  }`}
-                >
-                  {toolsOpen ? (
-                    <X className="w-5 h-5" />
-                  ) : (
-                    <Plus className="w-5 h-5" />
-                  )}
-                </button>
+              <input
+                ref={videoInputRef}
+                type="file"
+                accept="video/*"
+                onChange={handleVideoUpload}
+                className="hidden"
+              />
 
-                <input
-                  type="text"
-                  value={text}
-                  onChange={(e) => setText(e.target.value)}
-                  placeholder="Write a message..."
-                  className="flex-1 min-w-0 px-4 py-2.5 bg-slate-800/85 border border-white/10 focus:border-violet-400/70 rounded-full text-[15px] text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-500/20 transition"
-                />
+              {recording ? (
+                <div className="flex items-center justify-between gap-2 w-full px-3 py-2 rounded-full bg-rose-500/15 border border-rose-500/40">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-pulse shrink-0" />
+                    <span className="text-sm font-semibold text-rose-200 tabular-nums">
+                      {formatDuration(recordSeconds)}
+                    </span>
+                    <span className="text-xs text-slate-300 truncate">
+                      Recording voice...
+                    </span>
+                  </div>
 
-                <button
-                  type="submit"
-                  disabled={!text.trim() || sending}
-                  aria-label="Send message"
-                  className="w-10 h-10 rounded-full bg-gradient-to-br from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 disabled:opacity-40 text-white flex items-center justify-center shrink-0 shadow-md shadow-violet-600/25 transition cursor-pointer"
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={cancelVoiceRecording}
+                      aria-label="Cancel voice recording"
+                      className="w-9 h-9 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center justify-center cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={sendVoiceRecording}
+                      disabled={sending}
+                      aria-label="Send voice note"
+                      className="px-3.5 h-9 rounded-full bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Square className="w-3 h-3 fill-current" />
+                      <span>Send</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <form
+                  onSubmit={handleSendText}
+                  className="flex items-center gap-2 w-full"
                 >
-                  <Send className="w-4 h-4" />
-                </button>
-              </form>
+                  <button
+                    type="button"
+                    onClick={() => setToolsOpen((prev) => !prev)}
+                    aria-label="More options"
+                    className={`w-10 h-10 rounded-full border flex items-center justify-center shrink-0 transition cursor-pointer ${
+                      toolsOpen
+                        ? "bg-violet-600/25 border-violet-400 text-violet-300"
+                        : "bg-slate-800/90 border-white/10 text-slate-300 hover:text-white"
+                    }`}
+                  >
+                    {toolsOpen ? (
+                      <X className="w-5 h-5" />
+                    ) : (
+                      <Plus className="w-5 h-5" />
+                    )}
+                  </button>
+
+                  <input
+                    type="text"
+                    value={text}
+                    onChange={(e) => setText(e.target.value)}
+                    placeholder="Write a message..."
+                    className="flex-1 min-w-0 px-4 py-2.5 bg-slate-800/85 border border-white/10 focus:border-violet-400/70 rounded-full text-[15px] text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-500/20 transition"
+                  />
+
+                  <button
+                    type="submit"
+                    disabled={!text.trim() || sending}
+                    aria-label="Send message"
+                    className="w-10 h-10 rounded-full bg-gradient-to-br from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 disabled:opacity-40 text-white flex items-center justify-center shrink-0 shadow-md shadow-violet-600/25 transition cursor-pointer"
+                  >
+                    <Send className="w-4 h-4" />
+                  </button>
+                </form>
+              )}
             </div>
           </>
         )}
@@ -662,7 +1005,11 @@ export default function ChatWorkspace({
           onClose={() => setShowSketchModal(false)}
           onSendSketch={(dataUrl) => {
             setShowSketchModal(false);
-            dispatchMessage({ type: "sketch", mediaUrl: dataUrl });
+            dispatchMessage({
+              type: "sketch",
+              content: "Sketch",
+              mediaUrl: dataUrl,
+            });
           }}
         />
       )}
@@ -672,7 +1019,11 @@ export default function ChatWorkspace({
           onClose={() => setShowCameraModal(false)}
           onCapture={(dataUrl) => {
             setShowCameraModal(false);
-            dispatchMessage({ type: "image", mediaUrl: dataUrl });
+            dispatchMessage({
+              type: "image",
+              content: "Snap",
+              mediaUrl: dataUrl,
+            });
           }}
         />
       )}
@@ -682,7 +1033,20 @@ export default function ChatWorkspace({
           onClose={() => setShowStickerModal(false)}
           onSelectSticker={(sticker) => {
             setShowStickerModal(false);
-            dispatchMessage({ type: "sticker", content: sticker });
+            const isUrlOrGif =
+              typeof sticker === "string" &&
+              (sticker.startsWith("http") ||
+                sticker.startsWith("data:") ||
+                isGifUrlOrData(sticker));
+            if (isUrlOrGif) {
+              dispatchMessage({
+                type: isGifUrlOrData(sticker) ? "gif" : "sticker",
+                content: isGifUrlOrData(sticker) ? "GIF" : "Sticker",
+                mediaUrl: sticker,
+              });
+            } else {
+              dispatchMessage({ type: "sticker", content: sticker });
+            }
           }}
         />
       )}
