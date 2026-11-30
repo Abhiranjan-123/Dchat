@@ -18,5 +18,10 @@
     "mongoose": "^9.13.1",
     "nodemailer": "^10.6.1",
     "socket.io": "^4.8.4"
+  },
+  {
+  "dependencies": {
+    "google-auth-library": "^9.14.1"
   }
+}
 }
