@@ -15,8 +15,6 @@ import {
   Camera,
   Smile,
   Image as ImageIcon,
-  Mic,
-  Square,
   Users,
   MessageSquare,
   ChevronLeft,
@@ -34,16 +32,9 @@ const normalizeMsg = (m) => {
     receiverId: m.receiverId || m.receiver?._id || m.receiver,
     type: m.type || "text",
     content: m.content ?? m.text ?? "",
-    mediaUrl: m.mediaUrl || m.imageUrl || m.audioUrl || "",
-    duration: m.duration || 0,
+    mediaUrl: m.mediaUrl || m.imageUrl || "",
     createdAt: m.createdAt || new Date().toISOString(),
   };
-};
-
-const formatDuration = (sec) => {
-  const mins = Math.floor(sec / 60);
-  const rem = sec % 60;
-  return `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
 };
 
 export default function ChatWorkspace({
@@ -58,10 +49,6 @@ export default function ChatWorkspace({
   const [loadingMsgs, setLoadingMsgs] = useState(false);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState("");
-
-  // Voice recording state
-  const [recording, setRecording] = useState(false);
-  const [recordSeconds, setRecordSeconds] = useState(0);
 
   // Mobile: toggle friend switcher drawer only when user clicks Friends/Switch
   const [mobileFriendPickerOpen, setMobileFriendPickerOpen] = useState(false);
@@ -79,19 +66,9 @@ export default function ChatWorkspace({
   const toolsRef = useRef(null);
   const activeFriendRef = useRef(null);
 
-  const mediaRecorderRef = useRef(null);
-  const audioChunksRef = useRef([]);
-  const audioStreamRef = useRef(null);
-  const recordTimerRef = useRef(null);
-  const recordSecondsRef = useRef(0);
-
   useEffect(() => {
     activeFriendRef.current = activeFriend;
   }, [activeFriend]);
-
-  useEffect(() => {
-    recordSecondsRef.current = recordSeconds;
-  }, [recordSeconds]);
 
   // Auto-select first friend when available
   useEffect(() => {
@@ -159,8 +136,6 @@ export default function ChatWorkspace({
         const preview =
           msg.type === "text"
             ? msg.content
-            : msg.type === "audio" || msg.type === "voice"
-            ? "Sent a voice message"
             : msg.type === "sketch"
             ? "Sent a sketch"
             : msg.type === "sticker"
@@ -238,177 +213,46 @@ export default function ChatWorkspace({
     return () => document.removeEventListener("mousedown", handleOutside);
   }, []);
 
-  const cleanupRecordingResources = useCallback(() => {
-    if (recordTimerRef.current) {
-      clearInterval(recordTimerRef.current);
-      recordTimerRef.current = null;
-    }
-    if (audioStreamRef.current) {
-      audioStreamRef.current.getTracks().forEach((track) => track.stop());
-      audioStreamRef.current = null;
-    }
-    mediaRecorderRef.current = null;
-    audioChunksRef.current = [];
-    setRecording(false);
-    setRecordSeconds(0);
-    recordSecondsRef.current = 0;
-  }, []);
+  const dispatchMessage = async ({
+    type = "text",
+    content = "",
+    mediaUrl = "",
+  }) => {
+    if (!user?.id || !activeFriend?.id) return;
+    if (type === "text" && !content.trim()) return;
 
-  // Cleanup microphone stream on unmount
-  useEffect(() => {
-    return () => {
-      if (recordTimerRef.current) clearInterval(recordTimerRef.current);
-      if (audioStreamRef.current) {
-        audioStreamRef.current.getTracks().forEach((track) => track.stop());
-      }
-    };
-  }, []);
-
-  const dispatchMessage = useCallback(
-    async ({ type = "text", content = "", mediaUrl = "", duration = 0 }) => {
-      if (!user?.id || !activeFriend?.id) return;
-      if (type === "text" && !content.trim()) return;
-      if ((type === "audio" || type === "image" || type === "sketch") && !mediaUrl)
-        return;
-
-      setSending(true);
-      setSendError("");
-
-      const payload = {
-        senderId: user.id,
-        receiverId: activeFriend.id,
-        type,
-        content: type === "text" ? content.trim() : content,
-        mediaUrl,
-        duration,
-      };
-
-      try {
-        const { data } = await axios.post(
-          `${API_BASE_URL}/messages/send`,
-          payload
-        );
-        const savedRaw = data?.message || data?.data || data || payload;
-        const savedMsg = normalizeMsg({
-          ...payload,
-          ...savedRaw,
-          senderId: savedRaw.senderId || payload.senderId,
-          receiverId: savedRaw.receiverId || payload.receiverId,
-          mediaUrl: savedRaw.mediaUrl || payload.mediaUrl,
-        });
-
-        appendUniqueMessage(savedMsg);
-        socketRef.current?.emit("send_message", savedMsg);
-        if (type === "text") setText("");
-      } catch (err) {
-        const errMsg =
-          err?.response?.data?.message ||
-          err?.message ||
-          "Message send failed. Check backend connection.";
-        setSendError(errMsg);
-      } finally {
-        setSending(false);
-      }
-    },
-    [user?.id, activeFriend?.id, appendUniqueMessage]
-  );
-
-  const startVoiceRecording = async () => {
-    if (recording || sending || !activeFriend?.id) return;
+    setSending(true);
     setSendError("");
-    setToolsOpen(false);
 
-    if (
-      typeof window === "undefined" ||
-      !navigator.mediaDevices?.getUserMedia ||
-      typeof MediaRecorder === "undefined"
-    ) {
-      setSendError("Voice recording is not supported on this browser.");
-      return;
-    }
-
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      audioStreamRef.current = stream;
-      audioChunksRef.current = [];
-
-      const recorder = new MediaRecorder(stream);
-      mediaRecorderRef.current = recorder;
-
-      recorder.ondataavailable = (event) => {
-        if (event.data && event.data.size > 0) {
-          audioChunksRef.current.push(event.data);
-        }
-      };
-
-      recorder.start();
-      setRecording(true);
-      setRecordSeconds(0);
-      recordSecondsRef.current = 0;
-
-      recordTimerRef.current = setInterval(() => {
-        setRecordSeconds((prev) => {
-          const next = prev + 1;
-          recordSecondsRef.current = next;
-          return next;
-        });
-      }, 1000);
-    } catch {
-      cleanupRecordingResources();
-      setSendError("Microphone permission denied or unavailable.");
-    }
-  };
-
-  const cancelVoiceRecording = () => {
-    const recorder = mediaRecorderRef.current;
-    if (recorder && recorder.state !== "inactive") {
-      recorder.onstop = null;
-      try {
-        recorder.stop();
-      } catch {
-        // ignore stop error
-      }
-    }
-    cleanupRecordingResources();
-  };
-
-  const sendVoiceRecording = () => {
-    const recorder = mediaRecorderRef.current;
-    const finalDuration = recordSecondsRef.current || 1;
-
-    if (!recorder) {
-      cleanupRecordingResources();
-      return;
-    }
-
-    recorder.onstop = () => {
-      const mimeType = recorder.mimeType || "audio/webm";
-      const blob = new Blob(audioChunksRef.current, { type: mimeType });
-      cleanupRecordingResources();
-
-      if (blob.size === 0) {
-        setSendError("Empty voice recording. Please try again.");
-        return;
-      }
-
-      const reader = new FileReader();
-      reader.onload = () => {
-        if (typeof reader.result === "string") {
-          dispatchMessage({
-            type: "audio",
-            content: `Voice message (${formatDuration(finalDuration)})`,
-            mediaUrl: reader.result,
-            duration: finalDuration,
-          });
-        }
-      };
-      reader.readAsDataURL(blob);
+    const payload = {
+      senderId: user.id,
+      receiverId: activeFriend.id,
+      type,
+      content: content.trim(),
+      mediaUrl,
     };
 
     try {
-      recorder.stop();
-    } catch {
-      cleanupRecordingResources();
+      const { data } = await axios.post(`${API_BASE_URL}/messages/send`, payload);
+      const savedRaw = data?.message || data?.data || data || payload;
+      const savedMsg = normalizeMsg({
+        ...payload,
+        ...savedRaw,
+        senderId: savedRaw.senderId || payload.senderId,
+        receiverId: savedRaw.receiverId || payload.receiverId,
+      });
+
+      appendUniqueMessage(savedMsg);
+      socketRef.current?.emit("send_message", savedMsg);
+      if (type === "text") setText("");
+    } catch (err) {
+      const errMsg =
+        err?.response?.data?.message ||
+        err?.message ||
+        "Message send failed. Check backend connection.";
+      setSendError(errMsg);
+    } finally {
+      setSending(false);
     }
   };
 
@@ -436,7 +280,7 @@ export default function ChatWorkspace({
 
   return (
     <div className="flex-1 flex min-h-0 bg-[#070b14] relative">
-      {/* Desktop Sidebar */}
+      {/* Desktop Sidebar (Hidden on Phone View so phone chat stays clean & spacious) */}
       <aside className="hidden md:flex w-80 flex-col bg-slate-900/60 border-r border-white/10 shrink-0">
         <div className="p-4 border-b border-white/10 flex items-center justify-between">
           <h2 className="text-sm font-semibold tracking-wide text-slate-200 uppercase">
@@ -503,7 +347,7 @@ export default function ChatWorkspace({
         </div>
       </aside>
 
-      {/* Mobile Friend Switcher Overlay */}
+      {/* Mobile Friend Switcher Overlay (Opens only when user taps Friends button in chat header) */}
       {mobileFriendPickerOpen && (
         <div className="md:hidden fixed inset-0 z-40 bg-black/75 backdrop-blur-sm flex flex-col">
           <div className="h-14 px-4 bg-slate-900 border-b border-white/10 flex items-center justify-between">
@@ -601,7 +445,7 @@ export default function ChatWorkspace({
           </div>
         ) : (
           <>
-            {/* Compact Chat Top Bar */}
+            {/* Compact Chat Top Bar (No cluttered Manage bar on phone) */}
             <div className="h-14 px-3 sm:px-5 bg-slate-900/65 backdrop-blur-md border-b border-white/10 flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2.5 min-w-0">
                 <button
@@ -635,6 +479,7 @@ export default function ChatWorkspace({
                 </div>
               </div>
 
+              {/* Single clean Friends switcher button on mobile */}
               <button
                 type="button"
                 onClick={() => setMobileFriendPickerOpen(true)}
@@ -645,7 +490,7 @@ export default function ChatWorkspace({
               </button>
             </div>
 
-            {/* Messages Scrollable Area */}
+            {/* Messages Scrollable Area (Full width on phone with readable typography) */}
             <div className="flex-1 overflow-y-auto px-3 sm:px-6 py-4 space-y-3">
               {sendError && (
                 <div className="px-3.5 py-2 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-200 flex items-center justify-between gap-2">
@@ -690,20 +535,6 @@ export default function ChatWorkspace({
                             alt={m.type}
                             className="rounded-xl max-h-72 w-auto object-contain"
                           />
-                        ) : m.type === "audio" || m.type === "voice" ? (
-                          <div className="flex flex-col gap-1 min-w-[210px] max-w-full">
-                            <audio
-                              controls
-                              preload="metadata"
-                              src={m.mediaUrl || m.content}
-                              className="w-full h-9"
-                            />
-                            {m.duration > 0 && (
-                              <span className="text-[11px] opacity-80">
-                                {formatDuration(m.duration)}
-                              </span>
-                            )}
-                          </div>
                         ) : m.type === "sticker" ? (
                           <span className="text-4xl leading-none block">
                             {m.content}
@@ -719,23 +550,14 @@ export default function ChatWorkspace({
               <div ref={messagesEndRef} />
             </div>
 
-            {/* Bottom Composer */}
+            {/* Bottom Composer: Message Input + Send + `+` behind which extra tools live */}
             <div
               ref={toolsRef}
               className="p-2.5 sm:px-5 sm:py-3.5 bg-slate-900/85 backdrop-blur-xl border-t border-white/10 relative shrink-0"
             >
               {/* Pop-over menu behind `+` icon */}
-              {toolsOpen && !recording && (
-                <div className="mb-2.5 p-2 bg-slate-900/95 border border-white/15 rounded-2xl shadow-2xl flex items-center justify-around sm:justify-start sm:gap-2 flex-wrap">
-                  <button
-                    type="button"
-                    onClick={startVoiceRecording}
-                    className="flex flex-col sm:flex-row items-center gap-1.5 px-3 py-2 rounded-xl hover:bg-white/10 text-xs sm:text-sm font-medium text-slate-200 cursor-pointer"
-                  >
-                    <Mic className="w-4 h-4 text-rose-400" />
-                    <span>Voice</span>
-                  </button>
-
+              {toolsOpen && (
+                <div className="mb-2.5 p-2 bg-slate-900/95 border border-white/15 rounded-2xl shadow-2xl flex items-center justify-around sm:justify-start sm:gap-2">
                   <button
                     type="button"
                     onClick={() => {
@@ -791,80 +613,44 @@ export default function ChatWorkspace({
                 className="hidden"
               />
 
-              {recording ? (
-                <div className="flex items-center justify-between gap-2 w-full px-3 py-2 rounded-full bg-rose-500/15 border border-rose-500/40">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-pulse shrink-0" />
-                    <span className="text-sm font-semibold text-rose-200 tabular-nums">
-                      {formatDuration(recordSeconds)}
-                    </span>
-                    <span className="text-xs text-slate-300 truncate">
-                      Recording voice...
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={cancelVoiceRecording}
-                      aria-label="Cancel voice recording"
-                      className="w-9 h-9 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center justify-center cursor-pointer"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={sendVoiceRecording}
-                      disabled={sending}
-                      aria-label="Send voice note"
-                      className="px-3.5 h-9 rounded-full bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Square className="w-3 h-3 fill-current" />
-                      <span>Send</span>
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <form
-                  onSubmit={handleSendText}
-                  className="flex items-center gap-2 w-full"
+              <form
+                onSubmit={handleSendText}
+                className="flex items-center gap-2 w-full"
+              >
+                <button
+                  type="button"
+                  onClick={() => setToolsOpen((prev) => !prev)}
+                  aria-label="More options"
+                  className={`w-10 h-10 rounded-full border flex items-center justify-center shrink-0 transition cursor-pointer ${
+                    toolsOpen
+                      ? "bg-violet-600/25 border-violet-400 text-violet-300"
+                      : "bg-slate-800/90 border-white/10 text-slate-300 hover:text-white"
+                  }`}
                 >
-                  <button
-                    type="button"
-                    onClick={() => setToolsOpen((prev) => !prev)}
-                    aria-label="More options"
-                    className={`w-10 h-10 rounded-full border flex items-center justify-center shrink-0 transition cursor-pointer ${
-                      toolsOpen
-                        ? "bg-violet-600/25 border-violet-400 text-violet-300"
-                        : "bg-slate-800/90 border-white/10 text-slate-300 hover:text-white"
-                    }`}
-                  >
-                    {toolsOpen ? (
-                      <X className="w-5 h-5" />
-                    ) : (
-                      <Plus className="w-5 h-5" />
-                    )}
-                  </button>
+                  {toolsOpen ? (
+                    <X className="w-5 h-5" />
+                  ) : (
+                    <Plus className="w-5 h-5" />
+                  )}
+                </button>
 
-                  <input
-                    type="text"
-                    value={text}
-                    onChange={(e) => setText(e.target.value)}
-                    placeholder="Write a message..."
-                    className="flex-1 min-w-0 px-4 py-2.5 bg-slate-800/85 border border-white/10 focus:border-violet-400/70 rounded-full text-[15px] text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-500/20 transition"
-                  />
+                <input
+                  type="text"
+                  value={text}
+                  onChange={(e) => setText(e.target.value)}
+                  placeholder="Write a message..."
+                  className="flex-1 min-w-0 px-4 py-2.5 bg-slate-800/85 border border-white/10 focus:border-violet-400/70 rounded-full text-[15px] text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-500/20 transition"
+                />
 
-                  <button
-                    type="submit"
-                    disabled={!text.trim() || sending}
-                    aria-label="Send message"
-                    className="w-10 h-10 rounded-full bg-gradient-to-br from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 disabled:opacity-40 text-white flex items-center justify-center shrink-0 shadow-md shadow-violet-600/25 transition cursor-pointer"
-                  >
-                    <Send className="w-4 h-4" />
-                  </button>
-                </form>
-              )}
+                <button
+                  type="submit"
+                  disabled={!text.trim() || sending}
+                  aria-label="Send message"
+                  className="w-10 h-10 rounded-full bg-gradient-to-br from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 disabled:opacity-40 text-white flex items-center justify-center shrink-0 shadow-md shadow-violet-600/25 transition cursor-pointer"
+                >
+                  <Send className="w-4 h-4" />
+                </button>
+              </form>
             </div>
           </>
         )}
