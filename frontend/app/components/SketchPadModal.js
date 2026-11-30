@@ -5,7 +5,12 @@ import { X, Send, Undo2, Trash2 } from "lucide-react";
 
 const COLORS = ["#ffffff", "#a78bfa", "#38bdf8", "#34d399", "#fbbf24", "#fb7185"];
 
-export default function SketchPadModal({ onClose, onSendSketch }) {
+export default function SketchPadModal({
+  onClose,
+  onSendSketch,
+  onSend,
+  onSave,
+}) {
   const canvasRef = useRef(null);
   const containerRef = useRef(null);
 
@@ -13,6 +18,22 @@ export default function SketchPadModal({ onClose, onSendSketch }) {
   const [color, setColor] = useState("#ffffff");
   const [lineWidth, setLineWidth] = useState(4);
   const [history, setHistory] = useState([]);
+
+  const exportCanvasData = useCallback((canvas) => {
+    try {
+      // Compact JPEG keeps base64 payload small for fast socket/DB delivery
+      const tempCanvas = document.createElement("canvas");
+      tempCanvas.width = canvas.width;
+      tempCanvas.height = canvas.height;
+      const tCtx = tempCanvas.getContext("2d");
+      tCtx.fillStyle = "#0b1020";
+      tCtx.fillRect(0, 0, tempCanvas.width, tempCanvas.height);
+      tCtx.drawImage(canvas, 0, 0);
+      return tempCanvas.toDataURL("image/jpeg", 0.85);
+    } catch {
+      return canvas.toDataURL("image/png");
+    }
+  }, []);
 
   const saveSnapshot = useCallback(() => {
     const canvas = canvasRef.current;
@@ -28,7 +49,10 @@ export default function SketchPadModal({ onClose, onSendSketch }) {
     const rect = container.getBoundingClientRect();
     const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
 
-    const prevImage = canvas.width > 0 && canvas.height > 0 ? canvas.toDataURL("image/png") : null;
+    const prevImage =
+      canvas.width > 0 && canvas.height > 0
+        ? canvas.toDataURL("image/png")
+        : null;
 
     canvas.width = Math.max(1, Math.floor(rect.width * dpr));
     canvas.height = Math.max(1, Math.floor(rect.height * dpr));
@@ -128,7 +152,9 @@ export default function SketchPadModal({ onClose, onSendSketch }) {
   const handleSend = () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    onSendSketch?.(canvas.toDataURL("image/png"));
+    const imageData = exportCanvasData(canvas);
+    const handler = onSendSketch || onSend || onSave;
+    handler?.(imageData);
   };
 
   return (
