@@ -63,12 +63,14 @@ const normalizeReactions = (raw) => {
 
 const normalizeMsg = (m) => {
   if (!m) return null;
-  const rawType = (m.type || "text").toLowerCase();
+  const rawType = (m.type || "text").toLowerCase().trim();
   const resolvedText = m.text ?? m.content ?? "";
   const resolvedMedia =
     m.attachmentData ||
     m.mediaUrl ||
     m.imageUrl ||
+    m.image ||
+    m.sketch ||
     m.sketchUrl ||
     m.audioUrl ||
     m.videoUrl ||
@@ -103,6 +105,7 @@ const normalizeMsg = (m) => {
       `${normalizeId(m.senderId || m.sender)}-${Date.now()}-${Math.random()}`,
     senderId: normalizeId(m.senderId || m.sender),
     receiverId: normalizeId(m.receiverId || m.receiver),
+    senderName: m.senderName || m.sender?.name || "",
     type: rawType,
     text: resolvedText,
     content: resolvedText,
@@ -252,20 +255,21 @@ export default function ChatWorkspace({
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState("");
 
-  // 90% screen sketch showcase modal for receiver
-  const [showcaseSketch, setShowcaseSketch] = useState(null);
+  // Full-screen sketch slideshow queue for receiver
+  const [sketchSlides, setSketchSlides] = useState([]);
+  const [activeSlideIdx, setActiveSlideIdx] = useState(0);
   const [showcaseReplyText, setShowcaseReplyText] = useState("");
 
   // 10-second auto-show banner/card on sender's screen when receiver replies
   const [autoReplyBanner, setAutoReplyBanner] = useState(null);
   const [replyCountdown, setReplyCountdown] = useState(0);
 
-  // Message action states
+  // Message & chat action states
   const [openReactionMsgId, setOpenReactionMsgId] = useState(null);
   const [openMenuMsgId, setOpenMenuMsgId] = useState(null);
   const [openChatMenuFriendId, setOpenChatMenuFriendId] = useState(null);
 
-  // Delete confirmation modal: { kind: "message" | "chat", msg?, friend?, mode: "me" | "everyone" }
+  // Delete confirmation modal
   const [deletePrompt, setDeletePrompt] = useState(null);
 
   // Voice recording state
@@ -288,6 +292,8 @@ export default function ChatWorkspace({
   const toolsRef = useRef(null);
   const activeFriendRef = useRef(null);
   const hiddenIdsRef = useRef(new Set());
+  const seenSketchIdsRef = useRef(new Set());
+  const seenReplyIdsRef = useRef(new Set());
 
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
@@ -304,6 +310,59 @@ export default function ChatWorkspace({
   useEffect(() => {
     recordSecondsRef.current = recordSeconds;
   }, [recordSeconds]);
+
+  const openSketchInSlideshow = useCallback((sketchMsg) => {
+    const src =
+      sketchMsg?.attachmentData ||
+      sketchMsg?.mediaUrl ||
+      sketchMsg?.imageUrl ||
+      sketchMsg?.image ||
+      sketchMsg?.sketch ||
+      "";
+    if (!src) return;
+
+    const slideId =
+      sketchMsg.id ||
+      `${sketchMsg.senderId || "s"}-${Date.now()}-${Math.random()}`;
+    if (seenSketchIdsRef.current.has(slideId)) return;
+    seenSketchIdsRef.current.add(slideId);
+
+    const normalizedSlide = {
+      ...sketchMsg,
+      id: slideId,
+      slideSrc: src,
+    };
+
+    setSketchSlides((prev) => {
+      const next = [...prev, normalizedSlide];
+      setActiveSlideIdx(next.length - 1);
+      return next;
+    });
+  }, []);
+
+  const closeCurrentSlide = useCallback(() => {
+    setShowcaseReplyText("");
+    setSketchSlides((prev) => {
+      if (prev.length <= 1) {
+        setActiveSlideIdx(0);
+        return [];
+      }
+      const next = prev.filter((_, i) => i !== activeSlideIdx);
+      setActiveSlideIdx((idx) => Math.min(idx, next.length - 1));
+      return next;
+    });
+  }, [activeSlideIdx]);
+
+  const currentSlide = sketchSlides[activeSlideIdx] || null;
+
+  // Auto-advance slideshow every 4 seconds when multiple sketches are queued
+  useEffect(() => {
+    if (sketchSlides.length <= 1) return;
+    const timer = setInterval(() => {
+      setActiveSlideIdx((prev) => (prev + 1) % sketchSlides.length);
+    }, 4000);
+    return () => clearInterval(timer);
+  }, [sketchSlides.length]);
 
   // 10-second timer for auto-shown reply on sender screen
   useEffect(() => {
@@ -447,15 +506,33 @@ export default function ChatWorkspace({
           (f) => normalizeId(f.id || f._id) === msg.senderId
         );
         const senderLabel =
-          senderObj?.name || senderObj?.username || "Friend";
+          senderObj?.name ||
+          senderObj?.username ||
+          raw?.senderName ||
+          msg.senderName ||
+          "Friend";
 
-        // 1. If incoming sketch -> 90% screen showcase on receiver side
-        if (msg.type === "sketch" && msg.mediaUrl) {
-          setShowcaseSketch({ ...msg, senderName: senderLabel });
+        const incomingMedia =
+          msg.attachmentData ||
+          msg.mediaUrl ||
+          raw?.imageUrl ||
+          raw?.image ||
+          raw?.sketch ||
+          "";
+
+        // 1. Full-screen sketch slideshow on receiver side
+        if ((msg.type === "sketch" || raw?.isSketch) && incomingMedia) {
+          openSketchInSlideshow({
+            ...msg,
+            attachmentData: incomingMedia,
+            mediaUrl: incomingMedia,
+            senderName: senderLabel,
+          });
         }
 
-        // 2. If incoming message is a reply to our message -> show automatically for 10 seconds
-        if (msg.replyTo) {
+        // 2. If incoming message is a reply -> auto-show for 10 seconds on sender screen
+        if (msg.replyTo && !seenReplyIdsRef.current.has(msg.id)) {
+          seenReplyIdsRef.current.add(msg.id);
           setAutoReplyBanner({
             ...msg,
             senderName: senderLabel,
@@ -537,7 +614,7 @@ export default function ChatWorkspace({
       socket.disconnect();
       socketRef.current = null;
     };
-  }, [currentUserId, friends, upsertMessage, onNotify]);
+  }, [currentUserId, friends, upsertMessage, onNotify, openSketchInSlideshow]);
 
   const fetchMessages = useCallback(
     async (showLoader = false) => {
@@ -756,21 +833,28 @@ export default function ChatWorkspace({
         setSending(false);
       }
     },
-    [currentUserId, activeFriend, activeFriendId, user?.name, replyTarget, upsertMessage]
+    [
+      currentUserId,
+      activeFriend,
+      activeFriendId,
+      user?.name,
+      replyTarget,
+      upsertMessage,
+    ]
   );
 
-  // Send reply directly from the 90% Sketch Showcase Modal
-  const handleShowcaseReplySubmit = (e) => {
+  // Send reply directly from the Full-Screen Sketch Slideshow
+  const handleSlideshowReplySubmit = (e) => {
     e.preventDefault();
     const trimmed = showcaseReplyText.trim();
-    if (!trimmed || !showcaseSketch) return;
+    if (!trimmed || !currentSlide) return;
 
     const senderFriendObj =
       friends.find(
-        (f) => normalizeId(f.id || f._id) === showcaseSketch.senderId
+        (f) => normalizeId(f.id || f._id) === currentSlide.senderId
       ) || {
-        id: showcaseSketch.senderId,
-        name: showcaseSketch.senderName || "Friend",
+        id: currentSlide.senderId,
+        name: currentSlide.senderName || "Friend",
       };
 
     dispatchMessage({
@@ -778,17 +862,16 @@ export default function ChatWorkspace({
       content: trimmed,
       targetFriend: senderFriendObj,
       explicitReply: {
-        id: showcaseSketch.id,
-        senderId: showcaseSketch.senderId,
-        senderName: showcaseSketch.senderName || "Friend",
+        id: currentSlide.id,
+        senderId: currentSlide.senderId,
+        senderName: currentSlide.senderName || "Friend",
         type: "sketch",
         text: "Sketch",
-        mediaUrl: showcaseSketch.mediaUrl || "",
+        mediaUrl: currentSlide.slideSrc || "",
       },
     });
 
-    setShowcaseReplyText("");
-    setShowcaseSketch(null);
+    closeCurrentSlide();
   };
 
   // Toggle 1 of the 4 specific emojis via /messages/react/:id
@@ -1122,7 +1205,7 @@ export default function ChatWorkspace({
             setShowcaseSketch({ ...m, senderName: senderDisplayName })
           }
           className="block text-left cursor-pointer group/sketch"
-          title="Open 90% Sketch View"
+          title="Open Full-Screen Sketch Slideshow"
         >
           <img
             src={src}
@@ -1261,64 +1344,87 @@ export default function ChatWorkspace({
         </div>
       )}
 
-      {/* 90% Screen Sketch Showcase Modal (Top Cut, Bottom Reply) */}
-      {showcaseSketch && (
-        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-3">
-          <div className="h-[90vh] w-[90vw] max-w-3xl rounded-2xl bg-slate-950 border border-white/15 shadow-2xl flex flex-col justify-between overflow-hidden">
-            {/* Top Bar: Cut Option */}
-            <div className="px-4 py-3 bg-slate-900/95 border-b border-white/10 flex items-center justify-between gap-2 shrink-0">
-              <div className="min-w-0">
-                <p className="text-sm font-semibold text-white truncate">
-                  Sketch from {showcaseSketch.senderName || "Friend"}
-                </p>
-                <p className="text-[11px] text-slate-400">
-                  90% Live Sketch Stage
-                </p>
-              </div>
+      {/* Full-Screen Sketch Slideshow Modal (Top Cut, Bottom Reply) */}
+      {currentSlide && (
+        <div className="fixed inset-0 z-50 w-screen h-screen bg-black/95 backdrop-blur-md flex flex-col justify-between overflow-hidden">
+          <div className="px-4 sm:px-6 py-3.5 bg-slate-950/90 border-b border-white/10 flex items-center justify-between gap-3 shrink-0">
+            <div className="min-w-0">
+              <p className="text-sm sm:text-base font-semibold text-white truncate">
+                Sketch from {currentSlide.senderName || "Friend"}
+              </p>
+              <p className="text-xs text-slate-400">
+                {sketchSlides.length > 1
+                  ? `Full-Screen Slideshow (${activeSlideIdx + 1} / ${sketchSlides.length})`
+                  : "Full-Screen Sketch View"}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {sketchSlides.length > 1 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActiveSlideIdx(
+                        (prev) =>
+                          (prev - 1 + sketchSlides.length) % sketchSlides.length
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-white cursor-pointer"
+                  >
+                    Prev
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActiveSlideIdx((prev) => (prev + 1) % sketchSlides.length)
+                    }
+                    className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-white cursor-pointer"
+                  >
+                    Next
+                  </button>
+                </>
+              )}
+
               <button
                 type="button"
-                onClick={() => {
-                  setShowcaseSketch(null);
-                  setShowcaseReplyText("");
-                }}
-                className="px-3 py-1.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/35 text-rose-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
+                onClick={closeCurrentSlide}
+                className="px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs sm:text-sm font-semibold flex items-center gap-1.5 cursor-pointer"
               >
                 <X className="w-4 h-4" />
                 <span>Cut</span>
               </button>
             </div>
-
-            {/* Center Sketch Stage */}
-            <div className="flex-1 min-h-0 flex items-center justify-center p-3 sm:p-5 bg-[#070b14]">
-              <img
-                src={showcaseSketch.attachmentData || showcaseSketch.mediaUrl}
-                alt="Sketch Showcase"
-                className="max-h-full max-w-full rounded-xl object-contain bg-white shadow-xl"
-              />
-            </div>
-
-            {/* Bottom Bar: Reply Option */}
-            <form
-              onSubmit={handleShowcaseReplySubmit}
-              className="px-3 sm:px-4 py-3 bg-slate-900/95 border-t border-white/10 flex items-center gap-2 shrink-0"
-            >
-              <input
-                type="text"
-                value={showcaseReplyText}
-                onChange={(e) => setShowcaseReplyText(e.target.value)}
-                placeholder={`Reply to ${showcaseSketch.senderName || "friend"}'s sketch...`}
-                className="flex-1 min-w-0 px-4 py-2.5 rounded-full bg-slate-800 border border-white/10 focus:border-violet-500 focus:outline-none text-sm text-white placeholder-slate-400"
-              />
-              <button
-                type="submit"
-                disabled={!showcaseReplyText.trim() || sending}
-                className="px-4 py-2.5 rounded-full bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 disabled:opacity-40 text-white text-sm font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
-              >
-                <CornerUpLeft className="w-4 h-4" />
-                <span>Reply</span>
-              </button>
-            </form>
           </div>
+
+          <div className="flex-1 min-h-0 w-full flex items-center justify-center p-3 sm:p-6 bg-[#050811]">
+            <img
+              src={currentSlide.slideSrc}
+              alt="Full Screen Sketch"
+              className="w-full h-full object-contain rounded-xl bg-white shadow-2xl"
+            />
+          </div>
+
+          <form
+            onSubmit={handleSlideshowReplySubmit}
+            className="px-3 sm:px-6 py-3.5 bg-slate-950/90 border-t border-white/10 flex items-center gap-2.5 shrink-0"
+          >
+            <input
+              type="text"
+              value={showcaseReplyText}
+              onChange={(e) => setShowcaseReplyText(e.target.value)}
+              placeholder={`Reply to ${currentSlide.senderName || "friend"}'s sketch...`}
+              className="flex-1 min-w-0 px-4 py-2.5 rounded-full bg-slate-800/90 border border-white/15 focus:border-violet-500 focus:outline-none text-sm text-white placeholder-slate-400"
+            />
+            <button
+              type="submit"
+              disabled={!showcaseReplyText.trim() || sending}
+              className="px-5 py-2.5 rounded-full bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 disabled:opacity-40 text-white text-sm font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
+            >
+              <CornerUpLeft className="w-4 h-4" />
+              <span>Reply</span>
+            </button>
+          </form>
         </div>
       )}
 
@@ -1875,7 +1981,6 @@ export default function ChatWorkspace({
               <div ref={messagesEndRef} />
             </div>
 
-            {/* Reply Preview Bar */}
             {replyTarget && (
               <div className="px-3 sm:px-5 py-2 bg-slate-900/95 border-t border-white/10 flex items-center justify-between gap-3 shrink-0">
                 <div className="min-w-0 border-l-2 border-violet-400 pl-2.5">
@@ -1900,7 +2005,6 @@ export default function ChatWorkspace({
               </div>
             )}
 
-            {/* Bottom Input / Recording Bar */}
             {recording ? (
               <div className="px-3 sm:px-5 py-2.5 bg-slate-900/80 backdrop-blur-md border-t border-white/10 flex items-center justify-between gap-3 shrink-0">
                 <div className="flex items-center gap-2.5 min-w-0">
@@ -2054,7 +2158,6 @@ export default function ChatWorkspace({
         )}
       </section>
 
-      {/* Delete Confirmation Modal (Message or Specific Chat -> Me / Everyone) */}
       {deletePrompt && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-sm rounded-2xl bg-slate-900 border border-white/15 p-5 space-y-4 shadow-2xl">
@@ -2105,7 +2208,6 @@ export default function ChatWorkspace({
         </div>
       )}
 
-      {/* Modals */}
       {showSketchModal && (
         <SketchPadModal
           onClose={() => setShowSketchModal(false)}
