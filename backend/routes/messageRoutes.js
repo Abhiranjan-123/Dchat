@@ -23,7 +23,7 @@ router.get('/:userId/:friendId', async (req, res) => {
 
     const [user, friend] = await Promise.all([
       User.findById(userId).select('friends blockedUsers'),
-      User.findById(friendId).select('blockedUsers')
+      User.findById(friendId).select('blockedUsers'),
     ]);
 
     if (!user || !friend) {
@@ -42,22 +42,22 @@ router.get('/:userId/:friendId', async (req, res) => {
       return res.status(200).json({
         messages: [],
         blockedByMe,
-        blockedByThem
+        blockedByThem,
       });
     }
 
     const messages = await Message.find({
       $or: [
         { sender: userId, receiver: friendId },
-        { sender: friendId, receiver: userId }
+        { sender: friendId, receiver: userId },
       ],
-      deletedFor: { $ne: new mongoose.Types.ObjectId(userId) }
+      deletedFor: { $ne: new mongoose.Types.ObjectId(userId) },
     }).sort({ createdAt: 1 });
 
     res.status(200).json({
       messages,
       blockedByMe: false,
-      blockedByThem: false
+      blockedByThem: false,
     });
   } catch (error) {
     res.status(500).json({ message: 'Failed to load messages.', error: error.message });
@@ -79,10 +79,11 @@ router.post('/send', async (req, res) => {
       sketchData = '',
       audioUrl = '',
       videoUrl = '',
+      duration = 0,
       fileName = '',
       mimeType = '',
       filterName = '',
-      replyTo = null
+      replyTo = null,
     } = req.body;
 
     const resolvedAttachment =
@@ -103,7 +104,7 @@ router.post('/send', async (req, res) => {
 
     const [sender, receiver] = await Promise.all([
       User.findById(senderId).select('friends blockedUsers name username'),
-      User.findById(receiverId).select('friends blockedUsers name username')
+      User.findById(receiverId).select('friends blockedUsers name username'),
     ]);
 
     if (!sender || !receiver) {
@@ -144,10 +145,11 @@ router.post('/send', async (req, res) => {
       text: resolvedText,
       attachmentData: resolvedAttachment,
       mediaUrl: resolvedAttachment,
+      duration: Number(duration) || 0,
       fileName,
       mimeType,
       filterName,
-      replyTo: replyTo || undefined
+      replyTo: replyTo || undefined,
     });
 
     emitToParticipants(req, senderId, receiverId, 'new_message', created);
@@ -155,41 +157,6 @@ router.post('/send', async (req, res) => {
     res.status(201).json({ message: created });
   } catch (error) {
     res.status(500).json({ message: 'Failed to send message.', error: error.message });
-  }
-});
-
-// PUT /api/messages/edit/:messageId (Edit own text message -> syncs both sides)
-router.put('/edit/:messageId', async (req, res) => {
-  try {
-    const { messageId } = req.params;
-    const { userId, text } = req.body;
-
-    if (!mongoose.Types.ObjectId.isValid(messageId)) {
-      return res.status(400).json({ message: 'Invalid message ID.' });
-    }
-
-    if (!text || !text.trim()) {
-      return res.status(400).json({ message: 'Updated message cannot be empty.' });
-    }
-
-    const msg = await Message.findById(messageId);
-    if (!msg) {
-      return res.status(404).json({ message: 'Message not found.' });
-    }
-
-    if (msg.sender.toString() !== String(userId)) {
-      return res.status(403).json({ message: 'You can only edit your own message.' });
-    }
-
-    msg.text = text.trim();
-    msg.edited = true;
-    await msg.save();
-
-    emitToParticipants(req, msg.sender, msg.receiver, 'message_updated', msg);
-
-    res.status(200).json({ message: msg });
-  } catch (error) {
-    res.status(500).json({ message: 'Failed to edit message.', error: error.message });
   }
 });
 
@@ -217,13 +184,13 @@ router.delete('/:messageId', async (req, res) => {
 
     if (scope === 'me') {
       await Message.findByIdAndUpdate(messageId, {
-        $addToSet: { deletedFor: new mongoose.Types.ObjectId(userId) }
+        $addToSet: { deletedFor: new mongoose.Types.ObjectId(userId) },
       });
 
       return res.status(200).json({
         message: 'Message deleted for you.',
         messageId: msg._id.toString(),
-        scope: 'me'
+        scope: 'me',
       });
     }
 
@@ -232,7 +199,7 @@ router.delete('/:messageId', async (req, res) => {
       sender: msg.sender.toString(),
       receiver: msg.receiver.toString(),
       scope: 'everyone',
-      forEveryone: true
+      forEveryone: true,
     };
 
     await Message.findByIdAndDelete(messageId);
@@ -245,7 +212,7 @@ router.delete('/:messageId', async (req, res) => {
   }
 });
 
-// POST /api/messages/react/:messageId (Add / toggle reaction -> syncs both sides)
+// POST /api/messages/react/:messageId (4-emoji toggle -> syncs both sides)
 router.post('/react/:messageId', async (req, res) => {
   try {
     const { messageId } = req.params;
@@ -287,28 +254,51 @@ router.post('/react/:messageId', async (req, res) => {
   }
 });
 
-// DELETE /api/messages/conversation/:userId/:friendId (Delete entire chat for everyone)
+// DELETE /api/messages/conversation/:userId/:friendId (scope = 'me' | 'everyone')
 router.delete('/conversation/:userId/:friendId', async (req, res) => {
   try {
     const { userId, friendId } = req.params;
+    const scope = req.body?.scope || req.query?.scope || 'everyone';
 
     if (!mongoose.Types.ObjectId.isValid(userId) || !mongoose.Types.ObjectId.isValid(friendId)) {
       return res.status(400).json({ message: 'Invalid user IDs.' });
     }
 
+    if (scope === 'me') {
+      await Message.updateMany(
+        {
+          $or: [
+            { sender: userId, receiver: friendId },
+            { sender: friendId, receiver: userId },
+          ],
+        },
+        {
+          $addToSet: { deletedFor: new mongoose.Types.ObjectId(userId) },
+        }
+      );
+
+      return res.status(200).json({
+        message: 'Chat deleted for you.',
+        userId,
+        friendId,
+        scope: 'me',
+      });
+    }
+
     await Message.deleteMany({
       $or: [
         { sender: userId, receiver: friendId },
-        { sender: friendId, receiver: userId }
-      ]
+        { sender: friendId, receiver: userId },
+      ],
     });
 
     emitToParticipants(req, userId, friendId, 'conversation_deleted', {
       userId,
-      friendId
+      friendId,
+      scope: 'everyone',
     });
 
-    res.status(200).json({ message: 'Entire chat deleted for everyone.' });
+    res.status(200).json({ message: 'Entire chat deleted for everyone.', scope: 'everyone' });
   } catch (error) {
     res.status(500).json({ message: 'Failed to delete conversation.', error: error.message });
   }
