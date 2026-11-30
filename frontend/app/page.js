@@ -21,10 +21,24 @@ import {
   Loader2,
   Settings,
   ChevronDown,
+  Sparkles,
 } from "lucide-react";
 
 const FRIENDS_API = `${API_BASE_URL}/friends`;
 const SESSION_KEY = "dchat_device_session_v1";
+
+const normalizeUserItem = (item) => {
+  if (!item) return null;
+  const u = item.user || item;
+  return {
+    id: u.id || u._id,
+    name: u.name || u.fullName || u.username || "User",
+    username: u.username || "",
+    email: u.email || "",
+    profilePic: u.profilePic || u.avatar || "",
+    relation: item.relation || u.relation || "none",
+  };
+};
 
 export default function HomePage() {
   const [user, setUser] = useState(null);
@@ -37,7 +51,10 @@ export default function HomePage() {
 
   const [friends, setFriends] = useState([]);
   const [requests, setRequests] = useState([]);
+  const [bannerAlert, setBannerAlert] = useState(null);
+  const [notifPermission, setNotifPermission] = useState("default");
 
+  // Search-only state: no friend suggestions shown when empty
   const [navQuery, setNavQuery] = useState("");
   const [navResults, setNavResults] = useState([]);
   const [navSearchOpen, setNavSearchOpen] = useState(false);
@@ -48,11 +65,22 @@ export default function HomePage() {
   const searchBoxRef = useRef(null);
   const notifBoxRef = useRef(null);
   const profileBoxRef = useRef(null);
+  const prevRequestIdsRef = useRef(new Set());
+
+  useEffect(() => {
+    if (typeof window !== "undefined" && "Notification" in window) {
+      setNotifPermission(Notification.permission);
+    }
+  }, []);
 
   const clearSession = useCallback(() => {
     setUser(null);
     setFriends([]);
     setRequests([]);
+    setNavQuery("");
+    setNavResults([]);
+    setNavSearchOpen(false);
+    setBannerAlert(null);
     setShowProfileModal(false);
     setShowFriendsModal(false);
     setShowNotifDropdown(false);
@@ -75,6 +103,70 @@ export default function HomePage() {
     }
   }, []);
 
+  const requestNotificationAccess = useCallback(async () => {
+    if (typeof window === "undefined" || !("Notification" in window)) {
+      setNotifPermission("unsupported");
+      return "unsupported";
+    }
+
+    if (Notification.permission === "granted") {
+      setNotifPermission("granted");
+      return "granted";
+    }
+
+    if (Notification.permission !== "denied") {
+      try {
+        const perm = await Notification.requestPermission();
+        setNotifPermission(perm);
+        return perm;
+      } catch {
+        setNotifPermission(Notification.permission);
+        return Notification.permission;
+      }
+    }
+
+    setNotifPermission("denied");
+    return "denied";
+  }, []);
+
+  const triggerPhoneNotification = useCallback(
+    async (title, body) => {
+      const alertObj = { id: Date.now(), title, body };
+      setBannerAlert(alertObj);
+
+      if (typeof window === "undefined" || !("Notification" in window)) return;
+
+      let perm = Notification.permission;
+      if (perm === "default") {
+        perm = await requestNotificationAccess();
+      }
+
+      if (perm === "granted") {
+        try {
+          if ("serviceWorker" in navigator) {
+            const reg = await navigator.serviceWorker.getRegistration();
+            if (reg?.showNotification) {
+              await reg.showNotification(title, {
+                body,
+                icon: "/favicon.ico",
+                tag: `dchat-alert-${title}`,
+              });
+              return;
+            }
+          }
+          new Notification(title, {
+            body,
+            icon: "/favicon.ico",
+            tag: `dchat-alert-${title}`,
+          });
+        } catch {
+          // fallback banner is already shown on screen
+        }
+      }
+    },
+    [requestNotificationAccess]
+  );
+
   useEffect(() => {
     try {
       const saved = sessionStorage.getItem(SESSION_KEY);
@@ -88,6 +180,19 @@ export default function HomePage() {
     }
   }, []);
 
+  // Ask notification permission as soon as user enters the app
+  useEffect(() => {
+    if (!user?.id) return;
+    requestNotificationAccess();
+  }, [user?.id, requestNotificationAccess]);
+
+  // Auto-hide in-app alert banner after 4.5 seconds
+  useEffect(() => {
+    if (!bannerAlert) return;
+    const t = setTimeout(() => setBannerAlert(null), 4500);
+    return () => clearTimeout(t);
+  }, [bannerAlert]);
+
   const refreshSocialData = useCallback(async () => {
     if (!user?.id) return;
     try {
@@ -95,12 +200,39 @@ export default function HomePage() {
         axios.get(`${FRIENDS_API}/list/${user.id}`),
         axios.get(`${FRIENDS_API}/requests/${user.id}`),
       ]);
-      setFriends(friendsRes.data.friends || []);
-      setRequests(reqRes.data.requests || []);
+      const rawFriends = friendsRes.data.friends || friendsRes.data || [];
+      const rawRequests = reqRes.data.requests || reqRes.data || [];
+
+      setFriends(
+        Array.isArray(rawFriends)
+          ? rawFriends.map(normalizeUserItem).filter((u) => u && u.id)
+          : []
+      );
+
+      if (Array.isArray(rawRequests)) {
+        const currentIds = new Set(
+          rawRequests.map((r) => r.requestId || r.id || r._id)
+        );
+        const brandNew = rawRequests.filter(
+          (r) => !prevRequestIdsRef.current.has(r.requestId || r.id || r._id)
+        );
+        if (prevRequestIdsRef.current.size > 0 && brandNew.length > 0) {
+          const senderName =
+            brandNew[0]?.from?.name ||
+            brandNew[0]?.from?.username ||
+            "Someone";
+          triggerPhoneNotification(
+            "New Friend Request",
+            `${senderName} sent you a friend request.`
+          );
+        }
+        prevRequestIdsRef.current = currentIds;
+        setRequests(rawRequests);
+      }
     } catch {
       // transient network error ignored
     }
-  }, [user?.id]);
+  }, [user?.id, triggerPhoneNotification]);
 
   useEffect(() => {
     if (!user?.id) return;
@@ -108,7 +240,7 @@ export default function HomePage() {
 
     const interval = setInterval(() => {
       refreshSocialData();
-    }, 3500);
+    }, 4000);
 
     return () => clearInterval(interval);
   }, [refreshSocialData, user?.id]);
@@ -129,9 +261,13 @@ export default function HomePage() {
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
 
+  // Private search: runs only when user types a query
   useEffect(() => {
-    if (!user?.id || !navQuery.trim()) {
+    const trimmed = navQuery.trim();
+    if (!user?.id || !trimmed) {
       setNavResults([]);
+      setNavSearchOpen(false);
+      setNavSearching(false);
       setNavMessage("");
       return;
     }
@@ -143,15 +279,29 @@ export default function HomePage() {
     const timer = setTimeout(async () => {
       try {
         const { data } = await axios.get(`${FRIENDS_API}/search`, {
-          params: { q: navQuery.trim(), userId: user.id },
+          params: { q: trimmed, userId: user.id },
         });
-        setNavResults(data.users || []);
+        const rawList = data.users || data.results || data || [];
+        const needle = trimmed.toLowerCase();
+
+        const filtered = (Array.isArray(rawList) ? rawList : [])
+          .map(normalizeUserItem)
+          .filter((person) => {
+            if (!person || !person.id || person.id === user.id) return false;
+            return (
+              person.name.toLowerCase().includes(needle) ||
+              person.username.toLowerCase().includes(needle) ||
+              person.email.toLowerCase().includes(needle)
+            );
+          });
+
+        setNavResults(filtered);
       } catch {
         setNavResults([]);
       } finally {
         setNavSearching(false);
       }
-    }, 250);
+    }, 220);
 
     return () => clearTimeout(timer);
   }, [navQuery, user?.id]);
@@ -163,7 +313,7 @@ export default function HomePage() {
       const { data } = await axios.post(`${FRIENDS_API}/request/${targetId}`, {
         senderId: user.id,
       });
-      setNavMessage(data.message);
+      setNavMessage(data.message || "Request sent.");
       setNavResults((prev) =>
         prev.map((person) =>
           person.id === targetId
@@ -209,6 +359,33 @@ export default function HomePage() {
 
   return (
     <div className="h-dvh bg-[#070b14] text-slate-100 flex flex-col overflow-hidden selection:bg-violet-500/30 selection:text-violet-100">
+      {/* Screen Alert Banner (Shows message & request alerts clearly on phone screen) */}
+      {bannerAlert && (
+        <div className="fixed top-16 left-3 right-3 sm:left-auto sm:right-5 sm:w-96 z-50 bg-slate-900/95 backdrop-blur-xl border border-violet-400/50 rounded-2xl p-3.5 shadow-2xl flex items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <div className="p-2 rounded-xl bg-violet-600/25 border border-violet-400/30 shrink-0 mt-0.5">
+              <Sparkles className="w-4 h-4 text-violet-300" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-xs font-semibold uppercase tracking-wider text-violet-300">
+                {bannerAlert.title}
+              </p>
+              <p className="text-sm text-white mt-0.5 break-words leading-snug">
+                {bannerAlert.body}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setBannerAlert(null)}
+            aria-label="Dismiss alert"
+            className="p-1 rounded-lg text-slate-400 hover:text-white cursor-pointer shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       <header className="h-16 px-3 sm:px-6 bg-slate-900/80 backdrop-blur-xl border-b border-white/10 flex items-center justify-between gap-2 sm:gap-4 shrink-0 relative z-30">
         {/* Brand */}
         <div className="flex items-center gap-2.5 shrink-0">
@@ -220,16 +397,18 @@ export default function HomePage() {
           </span>
         </div>
 
-        {/* Search Input */}
+        {/* Private Search Input (Zero suggestions until typed) */}
         <div ref={searchBoxRef} className="relative flex-1 max-w-md">
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={navQuery}
-              onFocus={() => navQuery.trim() && setNavSearchOpen(true)}
+              onFocus={() => {
+                if (navQuery.trim()) setNavSearchOpen(true);
+              }}
               onChange={(e) => setNavQuery(e.target.value)}
-              placeholder="Search people..."
+              placeholder="Search by name or @username..."
               className="w-full pl-9 pr-8 py-2 bg-slate-800/75 border border-white/10 focus:border-violet-400/70 rounded-full text-sm text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-500/20 transition"
             />
             {navQuery && (
@@ -237,6 +416,7 @@ export default function HomePage() {
                 type="button"
                 onClick={() => {
                   setNavQuery("");
+                  setNavResults([]);
                   setNavSearchOpen(false);
                 }}
                 aria-label="Clear search"
@@ -263,7 +443,7 @@ export default function HomePage() {
                   </div>
                 ) : navResults.length === 0 ? (
                   <div className="py-6 text-center text-xs text-slate-400">
-                    No users found for &ldquo;{navQuery}&rdquo;
+                    No matching user found for &ldquo;{navQuery.trim()}&rdquo;
                   </div>
                 ) : (
                   navResults.map((person) => (
@@ -328,7 +508,7 @@ export default function HomePage() {
           )}
         </div>
 
-        {/* Right Actions: Friends, Notifications, Profile Menu (with Logout inside) */}
+        {/* Right Actions: Friends, Notifications, Profile Menu */}
         <div className="flex items-center gap-2 sm:gap-3 shrink-0">
           <button
             type="button"
@@ -341,12 +521,15 @@ export default function HomePage() {
             <span className="hidden md:inline text-slate-400">Friends</span>
           </button>
 
-          {/* Notifications */}
+          {/* Notifications + Access Request */}
           <div ref={notifBoxRef} className="relative">
             <button
               type="button"
-              onClick={() => setShowNotifDropdown((prev) => !prev)}
-              title="Notifications"
+              onClick={async () => {
+                await requestNotificationAccess();
+                setShowNotifDropdown((prev) => !prev);
+              }}
+              title="Notifications & Alerts"
               className="relative p-2.5 bg-slate-800/80 hover:bg-slate-700/80 border border-white/10 rounded-full text-slate-300 hover:text-white transition cursor-pointer"
             >
               <Bell className="w-4 h-4 sm:w-5 sm:h-5" />
@@ -361,7 +544,7 @@ export default function HomePage() {
               <div className="absolute right-0 mt-2 w-80 bg-slate-900/95 backdrop-blur-xl border border-white/10 rounded-2xl shadow-2xl overflow-hidden z-50">
                 <div className="px-4 py-3 bg-white/5 border-b border-white/10 flex items-center justify-between">
                   <span className="text-xs font-semibold uppercase tracking-wider text-slate-200">
-                    Requests ({requests.length})
+                    Alerts & Requests ({requests.length})
                   </span>
                   <button
                     type="button"
@@ -375,10 +558,29 @@ export default function HomePage() {
                   </button>
                 </div>
 
+                {/* Alert Permission Status & Enable Button */}
+                <div className="px-4 py-2.5 bg-violet-500/10 border-b border-white/10 flex items-center justify-between gap-2">
+                  <span className="text-xs text-slate-300">
+                    Alert Access:{" "}
+                    <strong className="text-white capitalize">
+                      {notifPermission}
+                    </strong>
+                  </span>
+                  {notifPermission !== "granted" && (
+                    <button
+                      type="button"
+                      onClick={requestNotificationAccess}
+                      className="px-2.5 py-1 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-[11px] font-semibold cursor-pointer"
+                    >
+                      Allow Alert
+                    </button>
+                  )}
+                </div>
+
                 <div className="max-h-72 overflow-y-auto divide-y divide-white/5">
                   {requests.length === 0 ? (
                     <div className="py-8 px-4 text-center text-xs text-slate-400">
-                      No new requests right now.
+                      No pending requests. New messages and requests will alert you here.
                     </div>
                   ) : (
                     requests.map((reqItem) => (
@@ -493,6 +695,7 @@ export default function HomePage() {
         friends={friends}
         onOpenFriends={() => setShowFriendsModal(true)}
         onSync={refreshSocialData}
+        onNotify={triggerPhoneNotification}
       />
 
       {showProfileModal && (
