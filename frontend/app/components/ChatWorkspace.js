@@ -355,7 +355,6 @@ export default function ChatWorkspace({
 
   const currentSlide = sketchSlides[activeSlideIdx] || null;
 
-  // Auto-advance slideshow every 4 seconds when multiple sketches are queued
   useEffect(() => {
     if (sketchSlides.length <= 1) return;
     const timer = setInterval(() => {
@@ -364,7 +363,6 @@ export default function ChatWorkspace({
     return () => clearInterval(timer);
   }, [sketchSlides.length]);
 
-  // 10-second timer for auto-shown reply on sender screen
   useEffect(() => {
     if (!autoReplyBanner) {
       setReplyCountdown(0);
@@ -448,7 +446,6 @@ export default function ChatWorkspace({
     setMessages((prev) => mergeMessageLists(prev, [msg]));
   }, []);
 
-  // Connect Socket.io
   useEffect(() => {
     if (!currentUserId) return;
 
@@ -520,7 +517,6 @@ export default function ChatWorkspace({
           raw?.sketch ||
           "";
 
-        // 1. Full-screen sketch slideshow on receiver side
         if ((msg.type === "sketch" || raw?.isSketch) && incomingMedia) {
           openSketchInSlideshow({
             ...msg,
@@ -530,7 +526,6 @@ export default function ChatWorkspace({
           });
         }
 
-        // 2. If incoming message is a reply -> auto-show for 10 seconds on sender screen
         if (msg.replyTo && !seenReplyIdsRef.current.has(msg.id)) {
           seenReplyIdsRef.current.add(msg.id);
           setAutoReplyBanner({
@@ -843,7 +838,6 @@ export default function ChatWorkspace({
     ]
   );
 
-  // Send reply directly from the Full-Screen Sketch Slideshow
   const handleSlideshowReplySubmit = (e) => {
     e.preventDefault();
     const trimmed = showcaseReplyText.trim();
@@ -874,7 +868,6 @@ export default function ChatWorkspace({
     closeCurrentSlide();
   };
 
-  // Toggle 1 of the 4 specific emojis via /messages/react/:id
   const handleToggleEmojiReaction = useCallback(
     async (msg, emoji = "❤️") => {
       if (!msg?.id || !currentUserId || msg.deletedForEveryone) return;
@@ -910,7 +903,6 @@ export default function ChatWorkspace({
     [currentUserId, upsertMessage]
   );
 
-  // Delete single message ("me" | "everyone")
   const executeDeleteMessage = useCallback(
     async (msg, mode = "me") => {
       if (!msg?.id || !currentUserId) return;
@@ -941,7 +933,6 @@ export default function ChatWorkspace({
     [currentUserId]
   );
 
-  // Delete entire specific chat ("me" | "everyone")
   const executeDeleteSpecificChat = useCallback(
     async (friendObj, mode = "me") => {
       const targetId = normalizeId(friendObj?.id || friendObj?._id);
@@ -1202,7 +1193,7 @@ export default function ChatWorkspace({
         <button
           type="button"
           onClick={() =>
-            setShowcaseSketch({ ...m, senderName: senderDisplayName })
+            openSketchInSlideshow({ ...m, senderName: senderDisplayName })
           }
           className="block text-left cursor-pointer group/sketch"
           title="Open Full-Screen Sketch Slideshow"
