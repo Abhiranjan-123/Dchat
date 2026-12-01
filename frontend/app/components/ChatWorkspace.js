@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 
 const REACTION_EMOJIS = ["❤️", "😂", "🔥", "👍"];
+const SKETCH_SLIDESHOW_SECONDS = 8;
 
 const normalizeId = (val) => {
   if (!val) return "";
@@ -72,11 +73,12 @@ const normalizeMsg = (m) => {
     m.image ||
     m.sketch ||
     m.sketchUrl ||
+    m.sketchData ||
     m.audioUrl ||
     m.videoUrl ||
-    (rawType === "sketch" &&
+    ((rawType === "sketch" || rawType === "image" || rawType === "gif") &&
     typeof resolvedText === "string" &&
-    resolvedText.startsWith("data:")
+    (resolvedText.startsWith("data:") || resolvedText.startsWith("http"))
       ? resolvedText
       : "");
 
@@ -147,10 +149,10 @@ const writeCachedMessages = (uid1, uid2, msgs) => {
   const key = getChatStorageKey(uid1, uid2);
   if (!key) return;
   try {
-    const trimmed = Array.isArray(msgs) ? msgs.slice(-150) : [];
+    const trimmed = Array.isArray(msgs) ? msgs.slice(-80) : [];
     window.localStorage.setItem(key, JSON.stringify(trimmed));
   } catch {
-    // Ignore quota errors
+    // Ignore quota errors on large base64 items
   }
 };
 
@@ -203,6 +205,7 @@ const extractMediaData = (input) => {
       input.dataUrl ||
       input.image ||
       input.sketch ||
+      input.sketchData ||
       input.attachmentData ||
       input.mediaUrl ||
       input.url ||
@@ -213,6 +216,45 @@ const extractMediaData = (input) => {
   }
   return "";
 };
+
+const compressImageDataUrl = (dataUrl, maxDim = 800, quality = 0.75) =>
+  new Promise((resolve) => {
+    if (
+      typeof window === "undefined" ||
+      typeof dataUrl !== "string" ||
+      !dataUrl.startsWith("data:image/") ||
+      dataUrl.startsWith("data:image/gif")
+    ) {
+      resolve(dataUrl);
+      return;
+    }
+
+    const img = new Image();
+    img.onload = () => {
+      try {
+        let { width, height } = img;
+        if (width > maxDim || height > maxDim) {
+          if (width >= height) {
+            height = Math.round((height * maxDim) / width);
+            width = maxDim;
+          } else {
+            width = Math.round((width * maxDim) / height);
+            height = maxDim;
+          }
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL("image/jpeg", quality));
+      } catch {
+        resolve(dataUrl);
+      }
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
 
 const formatDuration = (sec) => {
   const mins = Math.floor(sec / 60);
@@ -255,9 +297,12 @@ export default function ChatWorkspace({
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState("");
 
-  // Full-screen sketch slideshow queue for receiver
+  // 8-second full-screen sketch slideshow state for receiver
   const [sketchSlides, setSketchSlides] = useState([]);
   const [activeSlideIdx, setActiveSlideIdx] = useState(0);
+  const [slideSecondsLeft, setSlideSecondsLeft] = useState(
+    SKETCH_SLIDESHOW_SECONDS
+  );
   const [showcaseReplyText, setShowcaseReplyText] = useState("");
 
   // 10-second auto-show banner/card on sender's screen when receiver replies
@@ -333,6 +378,8 @@ export default function ChatWorkspace({
       slideSrc: src,
     };
 
+    setShowcaseReplyText("");
+    setSlideSecondsLeft(SKETCH_SLIDESHOW_SECONDS);
     setSketchSlides((prev) => {
       const next = [...prev, normalizedSlide];
       setActiveSlideIdx(next.length - 1);
@@ -342,6 +389,7 @@ export default function ChatWorkspace({
 
   const closeCurrentSlide = useCallback(() => {
     setShowcaseReplyText("");
+    setSlideSecondsLeft(SKETCH_SLIDESHOW_SECONDS);
     setSketchSlides((prev) => {
       if (prev.length <= 1) {
         setActiveSlideIdx(0);
@@ -355,14 +403,26 @@ export default function ChatWorkspace({
 
   const currentSlide = sketchSlides[activeSlideIdx] || null;
 
+  // 8-second countdown per sketch slide in full-screen slideshow
   useEffect(() => {
-    if (sketchSlides.length <= 1) return;
-    const timer = setInterval(() => {
-      setActiveSlideIdx((prev) => (prev + 1) % sketchSlides.length);
-    }, 4000);
-    return () => clearInterval(timer);
-  }, [sketchSlides.length]);
+    if (!currentSlide) return;
+    setSlideSecondsLeft(SKETCH_SLIDESHOW_SECONDS);
 
+    const timer = setInterval(() => {
+      setSlideSecondsLeft((prev) => {
+        if (prev <= 1) {
+          clearInterval(timer);
+          closeCurrentSlide();
+          return SKETCH_SLIDESHOW_SECONDS;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+
+    return () => clearInterval(timer);
+  }, [currentSlide?.id, closeCurrentSlide]);
+
+  // 10-second auto-show timer for incoming replies
   useEffect(() => {
     if (!autoReplyBanner) {
       setReplyCountdown(0);
@@ -624,6 +684,33 @@ export default function ChatWorkspace({
         );
         const list = Array.isArray(data) ? data : data.messages || [];
         const normalized = list.map(normalizeMsg).filter(Boolean);
+
+        // If receiver receives a new sketch via polling when socket was delayed
+        const newestSketch = [...normalized]
+          .reverse()
+          .find(
+            (m) =>
+              m.type === "sketch" &&
+              m.senderId &&
+              m.senderId !== currentUserId &&
+              (m.attachmentData || m.mediaUrl) &&
+              !seenSketchIdsRef.current.has(m.id)
+          );
+
+        if (newestSketch) {
+          const ageMs = Date.now() - new Date(newestSketch.createdAt).getTime();
+          if (ageMs >= 0 && ageMs < 20000) {
+            const senderObj = friends.find(
+              (f) => normalizeId(f.id || f._id) === newestSketch.senderId
+            );
+            openSketchInSlideshow({
+              ...newestSketch,
+              senderName:
+                senderObj?.name || senderObj?.username || activeFriend?.name || "Friend",
+            });
+          }
+        }
+
         setMessages((prev) => mergeMessageLists(prev, normalized));
       } catch {
         const cached = readCachedMessages(currentUserId, activeFriendId);
@@ -636,7 +723,7 @@ export default function ChatWorkspace({
         if (showLoader) setLoadingMsgs(false);
       }
     },
-    [currentUserId, activeFriendId]
+    [currentUserId, activeFriendId, friends, activeFriend?.name, openSketchInSlideshow]
   );
 
   useEffect(() => {
@@ -717,16 +804,22 @@ export default function ChatWorkspace({
         return;
       }
       if (type === "text" && !content.trim()) return;
+
+      let finalMedia = extractMediaData(mediaUrl);
       if (
         (type === "audio" ||
           type === "video" ||
           type === "image" ||
           type === "gif" ||
           type === "sketch") &&
-        !mediaUrl
+        !finalMedia
       ) {
         setSendError(`Unable to send ${type}: empty media data.`);
         return;
+      }
+
+      if (type === "image" || type === "sketch") {
+        finalMedia = await compressImageDataUrl(finalMedia, 800, 0.75);
       }
 
       setSending(true);
@@ -776,10 +869,12 @@ export default function ChatWorkspace({
         type,
         text: finalText,
         content: finalText,
-        attachmentData: mediaUrl || "",
-        mediaUrl: mediaUrl || "",
-        imageUrl: type === "sketch" || type === "image" ? mediaUrl : undefined,
-        sketchData: type === "sketch" ? mediaUrl : undefined,
+        attachmentData: finalMedia || "",
+        mediaUrl: finalMedia || "",
+        imageUrl: type === "sketch" || type === "image" ? finalMedia : undefined,
+        sketchData: type === "sketch" ? finalMedia : undefined,
+        audioUrl: type === "audio" ? finalMedia : undefined,
+        videoUrl: type === "video" ? finalMedia : undefined,
         duration,
         replyTo: formattedReply,
       };
@@ -801,9 +896,14 @@ export default function ChatWorkspace({
           mediaUrl:
             savedRaw.attachmentData ||
             savedRaw.mediaUrl ||
-            payload.mediaUrl,
+            payload.mediaUrl ||
+            finalMedia,
           replyTo: savedRaw.replyTo || formattedReply,
         });
+
+        if (socketRef.current?.connected) {
+          socketRef.current.emit("send_message", savedMsg);
+        }
 
         if (recipientId === activeFriendId) {
           upsertMessage(savedMsg);
@@ -1089,6 +1189,12 @@ export default function ChatWorkspace({
     if (!file) return;
     const isGif = file.type === "image/gif" || /\.gif$/i.test(file.name || "");
 
+    if (!isGif && file.size > 12 * 1024 * 1024) {
+      setSendError("Photo size zyada bada hai. 12MB se chhoti photo chunein.");
+      e.target.value = "";
+      return;
+    }
+
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === "string") {
@@ -1107,6 +1213,11 @@ export default function ChatWorkspace({
   const handleVideoUpload = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size > 15 * 1024 * 1024) {
+      setSendError("Video 15MB se chhota rakhein.");
+      e.target.value = "";
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === "string") {
@@ -1196,7 +1307,7 @@ export default function ChatWorkspace({
             openSketchInSlideshow({ ...m, senderName: senderDisplayName })
           }
           className="block text-left cursor-pointer group/sketch"
-          title="Open Full-Screen Sketch Slideshow"
+          title="Open 8s Full-Screen Sketch Slideshow"
         >
           <img
             src={src}
@@ -1335,7 +1446,7 @@ export default function ChatWorkspace({
         </div>
       )}
 
-      {/* Full-Screen Sketch Slideshow Modal (Top Cut, Bottom Reply) */}
+      {/* 8-Second Full-Screen Sketch Slideshow Modal (Top Cut + 8s Timer, Bottom Reply) */}
       {currentSlide && (
         <div className="fixed inset-0 z-50 w-screen h-screen bg-black/95 backdrop-blur-md flex flex-col justify-between overflow-hidden">
           <div className="px-4 sm:px-6 py-3.5 bg-slate-950/90 border-b border-white/10 flex items-center justify-between gap-3 shrink-0">
@@ -1343,40 +1454,18 @@ export default function ChatWorkspace({
               <p className="text-sm sm:text-base font-semibold text-white truncate">
                 Sketch from {currentSlide.senderName || "Friend"}
               </p>
-              <p className="text-xs text-slate-400">
+              <p className="text-xs text-violet-300">
+                Slideshow closes in {slideSecondsLeft}s
                 {sketchSlides.length > 1
-                  ? `Full-Screen Slideshow (${activeSlideIdx + 1} / ${sketchSlides.length})`
-                  : "Full-Screen Sketch View"}
+                  ? ` (${activeSlideIdx + 1} / ${sketchSlides.length})`
+                  : ""}
               </p>
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
-              {sketchSlides.length > 1 && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setActiveSlideIdx(
-                        (prev) =>
-                          (prev - 1 + sketchSlides.length) % sketchSlides.length
-                      )
-                    }
-                    className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-white cursor-pointer"
-                  >
-                    Prev
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setActiveSlideIdx((prev) => (prev + 1) % sketchSlides.length)
-                    }
-                    className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-white cursor-pointer"
-                  >
-                    Next
-                  </button>
-                </>
-              )}
-
+              <span className="px-2.5 py-1 rounded-full bg-white/10 text-xs font-semibold text-white">
+                {slideSecondsLeft}s
+              </span>
               <button
                 type="button"
                 onClick={closeCurrentSlide}
@@ -1388,10 +1477,19 @@ export default function ChatWorkspace({
             </div>
           </div>
 
+          <div className="h-1 w-full bg-white/10 shrink-0">
+            <div
+              className="h-full bg-gradient-to-r from-violet-500 to-fuchsia-500 transition-all duration-1000"
+              style={{
+                width: `${(slideSecondsLeft / SKETCH_SLIDESHOW_SECONDS) * 100}%`,
+              }}
+            />
+          </div>
+
           <div className="flex-1 min-h-0 w-full flex items-center justify-center p-3 sm:p-6 bg-[#050811]">
             <img
               src={currentSlide.slideSrc}
-              alt="Full Screen Sketch"
+              alt="Full Screen Sketch Slideshow"
               className="w-full h-full object-contain rounded-xl bg-white shadow-2xl"
             />
           </div>
@@ -1658,7 +1756,6 @@ export default function ChatWorkspace({
           </div>
         ) : (
           <>
-            {/* Compact Chat Top Bar */}
             <div className="h-14 px-3 sm:px-5 bg-slate-900/65 backdrop-blur-md border-b border-white/10 flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2.5 min-w-0">
                 <button
@@ -1720,7 +1817,6 @@ export default function ChatWorkspace({
               </div>
             </div>
 
-            {/* Messages Scrollable Area */}
             <div className="flex-1 overflow-y-auto px-3 sm:px-6 py-4 space-y-3">
               {sendError && (
                 <div className="px-3.5 py-2 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-200 flex items-center justify-between gap-2">
