@@ -30,8 +30,10 @@ const SESSION_KEY = "dchat_device_session_v1";
 const normalizeUserItem = (item) => {
   if (!item) return null;
   const u = item.user || item;
+  const uid = u.id || u._id;
   return {
-    id: u.id || u._id,
+    id: uid,
+    _id: uid,
     name: u.name || u.fullName || u.username || "User",
     username: u.username || "",
     email: u.email || "",
@@ -54,7 +56,6 @@ export default function HomePage() {
   const [bannerAlert, setBannerAlert] = useState(null);
   const [notifPermission, setNotifPermission] = useState("default");
 
-  // Search-only state: no friend suggestions shown when empty
   const [navQuery, setNavQuery] = useState("");
   const [navResults, setNavResults] = useState([]);
   const [navSearchOpen, setNavSearchOpen] = useState(false);
@@ -66,6 +67,8 @@ export default function HomePage() {
   const notifBoxRef = useRef(null);
   const profileBoxRef = useRef(null);
   const prevRequestIdsRef = useRef(new Set());
+
+  const currentUserId = user?.id || user?._id || "";
 
   useEffect(() => {
     if (typeof window !== "undefined" && "Notification" in window) {
@@ -88,18 +91,38 @@ export default function HomePage() {
     if (typeof window !== "undefined") {
       sessionStorage.removeItem(SESSION_KEY);
       localStorage.removeItem("dchat_user");
+      localStorage.removeItem("dchat_auth_session");
     }
   }, []);
 
   const saveSession = useCallback((nextUser) => {
-    setUser(nextUser);
-    if (typeof window !== "undefined") {
-      if (nextUser) {
-        sessionStorage.setItem(SESSION_KEY, JSON.stringify(nextUser));
-      } else {
+    if (!nextUser) {
+      setUser(null);
+      if (typeof window !== "undefined") {
         sessionStorage.removeItem(SESSION_KEY);
       }
-      localStorage.removeItem("dchat_user");
+      return;
+    }
+
+    const uid = nextUser.id || nextUser._id;
+    const normalized = {
+      ...nextUser,
+      id: uid,
+      _id: uid,
+    };
+
+    setUser(normalized);
+    if (typeof window !== "undefined") {
+      try {
+        sessionStorage.setItem(SESSION_KEY, JSON.stringify(normalized));
+        localStorage.setItem(
+          "dchat_auth_session",
+          JSON.stringify({ user: normalized, savedAt: Date.now() })
+        );
+        localStorage.removeItem("dchat_user");
+      } catch {
+        // ignore storage errors
+      }
     }
   }, []);
 
@@ -169,9 +192,18 @@ export default function HomePage() {
 
   useEffect(() => {
     try {
-      const saved = sessionStorage.getItem(SESSION_KEY);
-      if (saved) {
-        setUser(JSON.parse(saved));
+      const savedSession = sessionStorage.getItem(SESSION_KEY);
+      if (savedSession) {
+        setUser(JSON.parse(savedSession));
+      } else {
+        const savedLocal = localStorage.getItem("dchat_auth_session");
+        if (savedLocal) {
+          const parsed = JSON.parse(savedLocal);
+          if (parsed?.user) {
+            setUser(parsed.user);
+            sessionStorage.setItem(SESSION_KEY, JSON.stringify(parsed.user));
+          }
+        }
       }
     } catch {
       sessionStorage.removeItem(SESSION_KEY);
@@ -180,13 +212,11 @@ export default function HomePage() {
     }
   }, []);
 
-  // Ask notification permission as soon as user enters the app
   useEffect(() => {
-    if (!user?.id) return;
+    if (!currentUserId) return;
     requestNotificationAccess();
-  }, [user?.id, requestNotificationAccess]);
+  }, [currentUserId, requestNotificationAccess]);
 
-  // Auto-hide in-app alert banner after 4.5 seconds
   useEffect(() => {
     if (!bannerAlert) return;
     const t = setTimeout(() => setBannerAlert(null), 4500);
@@ -194,11 +224,11 @@ export default function HomePage() {
   }, [bannerAlert]);
 
   const refreshSocialData = useCallback(async () => {
-    if (!user?.id) return;
+    if (!currentUserId) return;
     try {
       const [friendsRes, reqRes] = await Promise.all([
-        axios.get(`${FRIENDS_API}/list/${user.id}`),
-        axios.get(`${FRIENDS_API}/requests/${user.id}`),
+        axios.get(`${FRIENDS_API}/list/${currentUserId}`),
+        axios.get(`${FRIENDS_API}/requests/${currentUserId}`),
       ]);
       const rawFriends = friendsRes.data.friends || friendsRes.data || [];
       const rawRequests = reqRes.data.requests || reqRes.data || [];
@@ -232,10 +262,10 @@ export default function HomePage() {
     } catch {
       // transient network error ignored
     }
-  }, [user?.id, triggerPhoneNotification]);
+  }, [currentUserId, triggerPhoneNotification]);
 
   useEffect(() => {
-    if (!user?.id) return;
+    if (!currentUserId) return;
     refreshSocialData();
 
     const interval = setInterval(() => {
@@ -243,7 +273,7 @@ export default function HomePage() {
     }, 4000);
 
     return () => clearInterval(interval);
-  }, [refreshSocialData, user?.id]);
+  }, [refreshSocialData, currentUserId]);
 
   useEffect(() => {
     const handleClickOutside = (e) => {
@@ -261,10 +291,9 @@ export default function HomePage() {
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
 
-  // Private search: runs only when user types a query
   useEffect(() => {
     const trimmed = navQuery.trim();
-    if (!user?.id || !trimmed) {
+    if (!currentUserId || !trimmed) {
       setNavResults([]);
       setNavSearchOpen(false);
       setNavSearching(false);
@@ -279,7 +308,7 @@ export default function HomePage() {
     const timer = setTimeout(async () => {
       try {
         const { data } = await axios.get(`${FRIENDS_API}/search`, {
-          params: { q: trimmed, userId: user.id },
+          params: { q: trimmed, userId: currentUserId },
         });
         const rawList = data.users || data.results || data || [];
         const needle = trimmed.toLowerCase();
@@ -287,7 +316,7 @@ export default function HomePage() {
         const filtered = (Array.isArray(rawList) ? rawList : [])
           .map(normalizeUserItem)
           .filter((person) => {
-            if (!person || !person.id || person.id === user.id) return false;
+            if (!person || !person.id || person.id === currentUserId) return false;
             return (
               person.name.toLowerCase().includes(needle) ||
               person.username.toLowerCase().includes(needle) ||
@@ -304,14 +333,14 @@ export default function HomePage() {
     }, 220);
 
     return () => clearTimeout(timer);
-  }, [navQuery, user?.id]);
+  }, [navQuery, currentUserId]);
 
   const handleNavSendRequest = async (targetId) => {
     setActionId(targetId);
     setNavMessage("");
     try {
       const { data } = await axios.post(`${FRIENDS_API}/request/${targetId}`, {
-        senderId: user.id,
+        senderId: currentUserId,
       });
       setNavMessage(data.message || "Request sent.");
       setNavResults((prev) =>
@@ -335,7 +364,7 @@ export default function HomePage() {
     setActionId(requestId);
     try {
       await axios.post(`${FRIENDS_API}/respond/${requestId}`, {
-        userId: user.id,
+        userId: currentUserId,
         action,
       });
       await refreshSocialData();
@@ -359,7 +388,6 @@ export default function HomePage() {
 
   return (
     <div className="h-dvh bg-[#070b14] text-slate-100 flex flex-col overflow-hidden selection:bg-violet-500/30 selection:text-violet-100">
-      {/* Screen Alert Banner (Shows message & request alerts clearly on phone screen) */}
       {bannerAlert && (
         <div className="fixed top-16 left-3 right-3 sm:left-auto sm:right-5 sm:w-96 z-50 bg-slate-900/95 backdrop-blur-xl border border-violet-400/50 rounded-2xl p-3.5 shadow-2xl flex items-start justify-between gap-3">
           <div className="flex items-start gap-2.5 min-w-0">
@@ -387,7 +415,6 @@ export default function HomePage() {
       )}
 
       <header className="h-16 px-3 sm:px-6 bg-slate-900/80 backdrop-blur-xl border-b border-white/10 flex items-center justify-between gap-2 sm:gap-4 shrink-0 relative z-30">
-        {/* Brand */}
         <div className="flex items-center gap-2.5 shrink-0">
           <div className="p-2 bg-gradient-to-br from-violet-600 to-indigo-600 rounded-xl shadow-lg shadow-violet-600/20">
             <Palette className="w-5 h-5 text-white" />
@@ -397,7 +424,6 @@ export default function HomePage() {
           </span>
         </div>
 
-        {/* Private Search Input (Zero suggestions until typed) */}
         <div ref={searchBoxRef} className="relative flex-1 max-w-md">
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -508,7 +534,6 @@ export default function HomePage() {
           )}
         </div>
 
-        {/* Right Actions: Friends, Notifications, Profile Menu */}
         <div className="flex items-center gap-2 sm:gap-3 shrink-0">
           <button
             type="button"
@@ -521,7 +546,6 @@ export default function HomePage() {
             <span className="hidden md:inline text-slate-400">Friends</span>
           </button>
 
-          {/* Notifications + Access Request */}
           <div ref={notifBoxRef} className="relative">
             <button
               type="button"
@@ -558,7 +582,6 @@ export default function HomePage() {
                   </button>
                 </div>
 
-                {/* Alert Permission Status & Enable Button */}
                 <div className="px-4 py-2.5 bg-violet-500/10 border-b border-white/10 flex items-center justify-between gap-2">
                   <span className="text-xs text-slate-300">
                     Alert Access:{" "}
@@ -628,7 +651,6 @@ export default function HomePage() {
             )}
           </div>
 
-          {/* Profile Picture Dropdown (Settings + Logout inside) */}
           <div ref={profileBoxRef} className="relative">
             <button
               type="button"
@@ -703,6 +725,7 @@ export default function HomePage() {
           user={user}
           onClose={() => setShowProfileModal(false)}
           onUserUpdate={(updatedUser) => saveSession(updatedUser)}
+          onProfileUpdated={(updatedUser) => saveSession(updatedUser)}
           onAccountDeleted={() => {
             setShowProfileModal(false);
             clearSession();
