@@ -122,51 +122,71 @@ const normalizeMsg = (m) => {
   };
 };
 
-const getChatStorageKey = (uid1, uid2) => {
-  if (!uid1 || !uid2) return "";
-  const pair = [String(uid1), String(uid2)].sort().join("__");
-  return `dchat_history_${pair}`;
+const isMessageBetweenUsers = (msg, uidA, uidB) => {
+  if (!msg || !uidA || !uidB) return false;
+  const a = String(uidA);
+  const b = String(uidB);
+  const s = String(msg.senderId || "");
+  const r = String(msg.receiverId || "");
+  if (!s || !r) return true;
+  return (s === a && r === b) || (s === b && r === a);
 };
 
-const readCachedMessages = (uid1, uid2) => {
+// Dedicated isolated storage key per (currentUser, specificFriend)
+const getSpecificFriendSpaceKey = (currentUserId, friendId) => {
+  if (!currentUserId || !friendId) return "";
+  return `dchat_friend_space_${String(currentUserId)}__${String(friendId)}`;
+};
+
+const readFriendSpaceMessages = (currentUserId, friendId) => {
   if (typeof window === "undefined") return [];
-  const key = getChatStorageKey(uid1, uid2);
+  const key = getSpecificFriendSpaceKey(currentUserId, friendId);
   if (!key) return [];
   try {
     const raw = window.localStorage.getItem(key);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed)
-      ? parsed.map(normalizeMsg).filter(Boolean)
+      ? parsed
+          .map(normalizeMsg)
+          .filter((m) => m && isMessageBetweenUsers(m, currentUserId, friendId))
       : [];
   } catch {
     return [];
   }
 };
 
-const writeCachedMessages = (uid1, uid2, msgs) => {
+const writeFriendSpaceMessages = (currentUserId, friendId, msgs) => {
   if (typeof window === "undefined") return;
-  const key = getChatStorageKey(uid1, uid2);
+  const key = getSpecificFriendSpaceKey(currentUserId, friendId);
   if (!key) return;
   try {
-    const trimmed = Array.isArray(msgs) ? msgs.slice(-80) : [];
-    window.localStorage.setItem(key, JSON.stringify(trimmed));
+    const scoped = (Array.isArray(msgs) ? msgs : [])
+      .map(normalizeMsg)
+      .filter((m) => m && isMessageBetweenUsers(m, currentUserId, friendId))
+      .slice(-120);
+    window.localStorage.setItem(key, JSON.stringify(scoped));
   } catch {
     // Ignore quota errors on large base64 items
   }
 };
 
-const mergeMessageLists = (existingList, incomingList) => {
+const mergeMessageLists = (existingList, incomingList, currentUserId, friendId) => {
   const byId = new Map();
   for (const item of existingList || []) {
-    if (item?.id) byId.set(item.id, normalizeMsg(item));
+    const norm = normalizeMsg(item);
+    if (norm?.id && isMessageBetweenUsers(norm, currentUserId, friendId)) {
+      byId.set(norm.id, norm);
+    }
   }
   for (const item of incomingList || []) {
-    if (!item?.id) continue;
-    const prev = byId.get(item.id);
     const next = normalizeMsg(item);
+    if (!next?.id || !isMessageBetweenUsers(next, currentUserId, friendId)) {
+      continue;
+    }
+    const prev = byId.get(next.id);
     if (!prev) {
-      byId.set(item.id, next);
+      byId.set(next.id, next);
     } else {
       const mergedReactions = {};
       const allEmojis = new Set([
@@ -178,7 +198,7 @@ const mergeMessageLists = (existingList, incomingList) => {
         const nArr = next.reactions?.[em];
         mergedReactions[em] = Array.isArray(nArr) ? nArr : pArr;
       }
-      byId.set(item.id, {
+      byId.set(next.id, {
         ...prev,
         ...next,
         mediaUrl: next.mediaUrl || prev.mediaUrl,
@@ -404,7 +424,6 @@ export default function ChatWorkspace({
 
   const currentSlide = sketchSlides[activeSlideIdx] || null;
 
-  // 8-second countdown per sketch slide in full-screen slideshow
   useEffect(() => {
     if (!currentSlide || showSketchModal) return;
     setSlideSecondsLeft(SKETCH_SLIDESHOW_SECONDS);
@@ -423,7 +442,6 @@ export default function ChatWorkspace({
     return () => clearInterval(timer);
   }, [currentSlide?.id, showSketchModal, closeCurrentSlide]);
 
-  // 10-second auto-show timer for incoming replies
   useEffect(() => {
     if (!autoReplyBanner) {
       setReplyCountdown(0);
@@ -443,9 +461,10 @@ export default function ChatWorkspace({
     return () => clearInterval(interval);
   }, [autoReplyBanner]);
 
+  // Persist messages strictly inside this specific friend's chat space
   useEffect(() => {
     if (!currentUserId || !activeFriendId) return;
-    writeCachedMessages(currentUserId, activeFriendId, messages);
+    writeFriendSpaceMessages(currentUserId, activeFriendId, messages);
   }, [currentUserId, activeFriendId, messages]);
 
   useEffect(() => {
@@ -473,7 +492,9 @@ export default function ChatWorkspace({
 
   const selectSpecificChat = useCallback(
     (friendObj) => {
+      const targetId = normalizeId(friendObj?.id || friendObj?._id);
       setActiveFriend(friendObj);
+      setMessages(readFriendSpaceMessages(currentUserId, targetId));
       setMobileFriendPickerOpen(false);
       setOpenMenuMsgId(null);
       setOpenReactionMsgId(null);
@@ -481,7 +502,7 @@ export default function ChatWorkspace({
       setReplyTarget(null);
       onSelectFriend?.(friendObj);
     },
-    [onSelectFriend]
+    [currentUserId, onSelectFriend]
   );
 
   useEffect(() => {
@@ -501,11 +522,27 @@ export default function ChatWorkspace({
     [currentUserId]
   );
 
-  const upsertMessage = useCallback((rawMsg) => {
-    const msg = normalizeMsg(rawMsg);
-    if (!msg) return;
-    setMessages((prev) => mergeMessageLists(prev, [msg]));
-  }, []);
+  const upsertMessageInFriendSpace = useCallback(
+    (rawMsg, targetFriendId) => {
+      const msg = normalizeMsg(rawMsg);
+      if (!msg || !targetFriendId) return;
+      if (!isMessageBetweenUsers(msg, currentUserId, targetFriendId)) return;
+
+      const prevSpace = readFriendSpaceMessages(currentUserId, targetFriendId);
+      const mergedSpace = mergeMessageLists(
+        prevSpace,
+        [msg],
+        currentUserId,
+        targetFriendId
+      );
+      writeFriendSpaceMessages(currentUserId, targetFriendId, mergedSpace);
+
+      if (targetFriendId === activeFriendId) {
+        setMessages(mergedSpace);
+      }
+    },
+    [currentUserId, activeFriendId]
+  );
 
   useEffect(() => {
     if (!currentUserId) return;
@@ -536,12 +573,7 @@ export default function ChatWorkspace({
       const peerId =
         msg.senderId === currentUserId ? msg.receiverId : msg.senderId;
       if (peerId) {
-        const prevPeerCache = readCachedMessages(currentUserId, peerId);
-        writeCachedMessages(
-          currentUserId,
-          peerId,
-          mergeMessageLists(prevPeerCache, [msg])
-        );
+        upsertMessageInFriendSpace(msg, peerId);
       }
 
       const currentFriend = activeFriendRef.current;
@@ -549,15 +581,7 @@ export default function ChatWorkspace({
         currentFriend?.id || currentFriend?._id
       );
       const isCurrentChat =
-        currentFriendId &&
-        ((msg.senderId === currentUserId &&
-          msg.receiverId === currentFriendId) ||
-          (msg.senderId === currentFriendId &&
-            msg.receiverId === currentUserId));
-
-      if (isCurrentChat) {
-        upsertMessage(msg);
-      }
+        currentFriendId && isMessageBetweenUsers(msg, currentUserId, currentFriendId);
 
       if (msg.senderId && msg.senderId !== currentUserId) {
         const senderObj = friends.find(
@@ -619,7 +643,13 @@ export default function ChatWorkspace({
     const handleMessageUpdated = (raw) => {
       const updated = normalizeMsg(raw);
       if (!updated?.id) return;
-      setMessages((prev) => mergeMessageLists(prev, [updated]));
+      const peerId =
+        updated.senderId === currentUserId
+          ? updated.receiverId
+          : updated.senderId;
+      if (peerId) {
+        upsertMessageInFriendSpace(updated, peerId);
+      }
     };
 
     const handleMessageDeleted = (data) => {
@@ -641,16 +671,12 @@ export default function ChatWorkspace({
     const handleConversationDeleted = (data) => {
       const uA = normalizeId(data?.userId);
       const uB = normalizeId(data?.friendId);
-      const currentFriendId = normalizeId(
-        activeFriendRef.current?.id || activeFriendRef.current?._id
-      );
-      if (
-        currentFriendId &&
-        ((uA === currentUserId && uB === currentFriendId) ||
-          (uB === currentUserId && uA === currentFriendId))
-      ) {
-        setMessages([]);
-        writeCachedMessages(currentUserId, currentFriendId, []);
+      const peerId = uA === currentUserId ? uB : uB === currentUserId ? uA : "";
+      if (peerId) {
+        writeFriendSpaceMessages(currentUserId, peerId, []);
+        if (peerId === normalizeId(activeFriendRef.current?.id || activeFriendRef.current?._id)) {
+          setMessages([]);
+        }
       }
     };
 
@@ -670,7 +696,13 @@ export default function ChatWorkspace({
       socket.disconnect();
       socketRef.current = null;
     };
-  }, [currentUserId, friends, upsertMessage, onNotify, openSketchInSlideshow]);
+  }, [
+    currentUserId,
+    friends,
+    upsertMessageInFriendSpace,
+    onNotify,
+    openSketchInSlideshow,
+  ]);
 
   const fetchMessages = useCallback(
     async (showLoader = false) => {
@@ -684,7 +716,9 @@ export default function ChatWorkspace({
           `${API_BASE_URL}/messages/${currentUserId}/${activeFriendId}`
         );
         const list = Array.isArray(data) ? data : data.messages || [];
-        const normalized = list.map(normalizeMsg).filter(Boolean);
+        const normalized = list
+          .map(normalizeMsg)
+          .filter((m) => m && isMessageBetweenUsers(m, currentUserId, activeFriendId));
 
         const newestSketch = [...normalized]
           .reverse()
@@ -714,11 +748,22 @@ export default function ChatWorkspace({
           }
         }
 
-        setMessages((prev) => mergeMessageLists(prev, normalized));
+        setMessages((prev) => {
+          const merged = mergeMessageLists(
+            prev,
+            normalized,
+            currentUserId,
+            activeFriendId
+          );
+          writeFriendSpaceMessages(currentUserId, activeFriendId, merged);
+          return merged;
+        });
       } catch {
-        const cached = readCachedMessages(currentUserId, activeFriendId);
+        const cached = readFriendSpaceMessages(currentUserId, activeFriendId);
         if (cached.length > 0) {
-          setMessages((prev) => mergeMessageLists(prev, cached));
+          setMessages((prev) =>
+            mergeMessageLists(prev, cached, currentUserId, activeFriendId)
+          );
         } else if (showLoader) {
           setMessages([]);
         }
@@ -737,7 +782,7 @@ export default function ChatWorkspace({
 
   useEffect(() => {
     setSendError("");
-    const cached = readCachedMessages(currentUserId, activeFriendId);
+    const cached = readFriendSpaceMessages(currentUserId, activeFriendId);
     setMessages(cached);
     fetchMessages(cached.length === 0);
   }, [currentUserId, activeFriendId, fetchMessages]);
@@ -898,7 +943,8 @@ export default function ChatWorkspace({
         const savedMsg = normalizeMsg({
           ...payload,
           ...savedRaw,
-          senderId: savedRaw.sender || savedRaw.senderId || payload.senderId,
+          senderId:
+            savedRaw.sender || savedRaw.senderId || payload.senderId,
           receiverId:
             savedRaw.receiver || savedRaw.receiverId || payload.receiverId,
           text: savedRaw.text ?? savedRaw.content ?? payload.text,
@@ -914,16 +960,7 @@ export default function ChatWorkspace({
           socketRef.current.emit("send_message", savedMsg);
         }
 
-        if (recipientId === activeFriendId) {
-          upsertMessage(savedMsg);
-        } else {
-          const prevCache = readCachedMessages(currentUserId, recipientId);
-          writeCachedMessages(
-            currentUserId,
-            recipientId,
-            mergeMessageLists(prevCache, [savedMsg])
-          );
-        }
+        upsertMessageInFriendSpace(savedMsg, recipientId);
 
         if (type === "text" && explicitReply === undefined) setText("");
         if (explicitReply === undefined) setReplyTarget(null);
@@ -940,10 +977,9 @@ export default function ChatWorkspace({
     [
       currentUserId,
       activeFriend,
-      activeFriendId,
       user?.name,
       replyTarget,
-      upsertMessage,
+      upsertMessageInFriendSpace,
     ]
   );
 
@@ -1052,8 +1088,8 @@ export default function ChatWorkspace({
           `${API_BASE_URL}/messages/react/${msg.id}`,
           { userId: currentUserId, emoji }
         );
-        if (data?.message) {
-          upsertMessage(data.message);
+        if (data?.message && activeFriendId) {
+          upsertMessageInFriendSpace(data.message, activeFriendId);
         }
       } catch {
         const currentUsers = msg.reactions?.[emoji] || [];
@@ -1073,7 +1109,7 @@ export default function ChatWorkspace({
         );
       }
     },
-    [currentUserId, upsertMessage]
+    [currentUserId, activeFriendId, upsertMessageInFriendSpace]
   );
 
   const executeDeleteMessage = useCallback(
@@ -1116,7 +1152,7 @@ export default function ChatWorkspace({
       if (targetId === activeFriendId) {
         setMessages([]);
       }
-      writeCachedMessages(currentUserId, targetId, []);
+      writeFriendSpaceMessages(currentUserId, targetId, []);
 
       try {
         await axios.delete(
@@ -1287,8 +1323,13 @@ export default function ChatWorkspace({
   };
 
   const visibleMessages = useMemo(
-    () => messages.filter((m) => !shouldHideForMe(m)),
-    [messages, shouldHideForMe]
+    () =>
+      messages.filter(
+        (m) =>
+          !shouldHideForMe(m) &&
+          isMessageBetweenUsers(m, currentUserId, activeFriendId)
+      ),
+    [messages, shouldHideForMe, currentUserId, activeFriendId]
   );
 
   const sortedFriends = useMemo(() => friends, [friends]);
@@ -1520,7 +1561,7 @@ export default function ChatWorkspace({
         </div>
       )}
 
-      {/* 8-Second Full-Screen Sketch Slideshow Modal (Top Cut + 8s Timer, Bottom Text + Sketch Reply) */}
+      {/* 8-Second Full-Screen Sketch Slideshow Modal */}
       {currentSlide && !showSketchModal && (
         <div className="fixed inset-0 z-50 w-screen h-screen bg-black/95 backdrop-blur-md flex flex-col justify-between overflow-hidden">
           <div className="px-4 sm:px-6 py-3.5 bg-slate-950/90 border-b border-white/10 flex items-center justify-between gap-3 shrink-0">
@@ -1599,11 +1640,11 @@ export default function ChatWorkspace({
         </div>
       )}
 
-      {/* Desktop Specific Chat Sidebar */}
+      {/* Desktop Friend Chat Spaces Sidebar */}
       <aside className="hidden md:flex w-80 flex-col bg-slate-900/60 border-r border-white/10 shrink-0">
         <div className="p-4 border-b border-white/10 flex items-center justify-between">
           <h2 className="text-sm font-semibold tracking-wide text-slate-200 uppercase">
-            Chats ({sortedFriends.length})
+            Friend Spaces ({sortedFriends.length})
           </h2>
           <button
             type="button"
@@ -1631,6 +1672,10 @@ export default function ChatWorkspace({
               const fId = normalizeId(f.id || f._id);
               const isSelected = activeFriendId === fId;
               const isChatMenuOpen = openChatMenuFriendId === fId;
+              const spaceCount = readFriendSpaceMessages(
+                currentUserId,
+                fId
+              ).length;
 
               return (
                 <div
@@ -1659,9 +1704,16 @@ export default function ChatWorkspace({
                       )}
                     </div>
                     <div className="min-w-0 flex-1">
-                      <p className="text-sm font-semibold text-white truncate">
-                        {f.name}
-                      </p>
+                      <div className="flex items-center justify-between gap-1.5">
+                        <p className="text-sm font-semibold text-white truncate">
+                          {f.name}
+                        </p>
+                        {spaceCount > 0 && (
+                          <span className="px-1.5 py-0.5 rounded-full bg-white/10 text-[10px] text-slate-300 shrink-0">
+                            {spaceCount}
+                          </span>
+                        )}
+                      </div>
                       <p className="text-xs text-slate-400 truncate">
                         @{f.username}
                       </p>
@@ -1676,7 +1728,7 @@ export default function ChatWorkspace({
                         prev === fId ? null : fId
                       );
                     }}
-                    title="Chat options"
+                    title="Chat space options"
                     className="p-1.5 rounded-full text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer shrink-0"
                   >
                     <MoreVertical className="w-4 h-4" />
@@ -1696,7 +1748,7 @@ export default function ChatWorkspace({
                         className="w-full px-3 py-2 text-left text-slate-200 hover:bg-white/10 flex items-center gap-2 cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5 text-slate-400" />
-                        <span>Delete chat for me</span>
+                        <span>Clear space for me</span>
                       </button>
                       <button
                         type="button"
@@ -1710,7 +1762,7 @@ export default function ChatWorkspace({
                         className="w-full px-3 py-2 text-left text-rose-300 hover:bg-rose-500/15 flex items-center gap-2 cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5 text-rose-400" />
-                        <span>Delete chat for everyone</span>
+                        <span>Delete for everyone</span>
                       </button>
                     </div>
                   )}
@@ -1721,12 +1773,12 @@ export default function ChatWorkspace({
         </div>
       </aside>
 
-      {/* Mobile Specific Chat Switcher Overlay */}
+      {/* Mobile Specific Friend Space Switcher Overlay */}
       {mobileFriendPickerOpen && (
         <div className="md:hidden fixed inset-0 z-40 bg-black/75 backdrop-blur-sm flex flex-col">
           <div className="h-14 px-4 bg-slate-900 border-b border-white/10 flex items-center justify-between">
             <span className="text-base font-semibold text-white">
-              Select Chat
+              Select Friend Space
             </span>
             <button
               type="button"
@@ -1809,7 +1861,7 @@ export default function ChatWorkspace({
         </div>
       )}
 
-      {/* Main Chat Area */}
+      {/* Main Friend-Specific Chat Space */}
       <section className="flex-1 flex flex-col min-w-0 min-h-0">
         {!activeFriend ? (
           <div className="flex-1 flex flex-col items-center justify-center p-6 text-center space-y-4">
@@ -1818,10 +1870,10 @@ export default function ChatWorkspace({
             </div>
             <div className="space-y-1">
               <h3 className="text-lg font-semibold text-white">
-                Start a Conversation
+                Select a Friend Chat Space
               </h3>
               <p className="text-sm text-slate-400 max-w-xs">
-                Open Friends to add or pick someone to chat with.
+                Pick a friend to open their dedicated message space.
               </p>
             </div>
             <button
@@ -1843,7 +1895,7 @@ export default function ChatWorkspace({
                 <button
                   type="button"
                   onClick={() => setMobileFriendPickerOpen(true)}
-                  title="Switch Chat"
+                  title="Switch Friend Space"
                   className="md:hidden p-1.5 -ml-1 rounded-full text-slate-300 hover:text-white hover:bg-white/10 transition cursor-pointer"
                 >
                   <ChevronLeft className="w-5 h-5" />
@@ -1862,9 +1914,14 @@ export default function ChatWorkspace({
                 </div>
 
                 <div className="min-w-0">
-                  <p className="text-sm sm:text-base font-semibold text-white truncate leading-tight">
-                    {activeFriend.name}
-                  </p>
+                  <div className="flex items-center gap-2">
+                    <p className="text-sm sm:text-base font-semibold text-white truncate leading-tight">
+                      {activeFriend.name}
+                    </p>
+                    <span className="hidden sm:inline-block px-2 py-0.5 rounded-full bg-violet-500/15 border border-violet-400/25 text-[10px] font-medium text-violet-300 shrink-0">
+                      Dedicated Space
+                    </span>
+                  </div>
                   <p className="text-xs text-slate-400 truncate">
                     @{activeFriend.username}
                   </p>
@@ -1894,7 +1951,7 @@ export default function ChatWorkspace({
                   className="md:hidden px-3 py-1.5 rounded-full bg-slate-800/90 hover:bg-slate-700 border border-white/10 text-xs font-medium text-violet-300 flex items-center gap-1.5 cursor-pointer"
                 >
                   <Users className="w-3.5 h-3.5" />
-                  <span>Chats</span>
+                  <span>Spaces</span>
                 </button>
               </div>
             </div>
@@ -1916,11 +1973,12 @@ export default function ChatWorkspace({
               {loadingMsgs ? (
                 <div className="h-full flex items-center justify-center gap-2 text-sm text-slate-400">
                   <Loader2 className="w-4 h-4 animate-spin text-violet-400" />
-                  <span>Loading messages...</span>
+                  <span>Loading {activeFriend.name}&apos;s chat space...</span>
                 </div>
               ) : visibleMessages.length === 0 ? (
                 <div className="h-full flex items-center justify-center text-sm text-slate-400 text-center px-4">
-                  Say hi to {activeFriend.name} to start chatting.
+                  Dedicated space for {activeFriend.name}. Messages here stay
+                  isolated to this chat.
                 </div>
               ) : (
                 visibleMessages.map((m, idx) => {
@@ -2326,7 +2384,7 @@ export default function ChatWorkspace({
                   type="text"
                   value={text}
                   onChange={(e) => setText(e.target.value)}
-                  placeholder={`Message ${activeFriend.name}...`}
+                  placeholder={`Message ${activeFriend.name}'s space...`}
                   className="flex-1 min-w-0 px-4 py-2.5 rounded-full bg-slate-800/80 border border-white/10 focus:border-violet-500 focus:outline-none text-sm text-white placeholder-slate-400"
                 />
 
@@ -2351,7 +2409,7 @@ export default function ChatWorkspace({
               {deletePrompt.kind === "chat"
                 ? deletePrompt.mode === "everyone"
                   ? "Delete this chat for everyone?"
-                  : "Delete this chat for me?"
+                  : "Clear this friend's chat space for me?"
                 : deletePrompt.mode === "everyone"
                 ? "Delete message for everyone?"
                 : "Delete message for me?"}
@@ -2359,8 +2417,8 @@ export default function ChatWorkspace({
             <p className="text-xs text-slate-400 leading-relaxed">
               {deletePrompt.kind === "chat"
                 ? deletePrompt.mode === "everyone"
-                  ? "All messages in this specific chat will be deleted for both sides."
-                  : "This chat history will be cleared from your view."
+                  ? "All messages in this friend's chat space will be deleted for both sides."
+                  : "Only this friend's chat space will be cleared from your view."
                 : deletePrompt.mode === "everyone"
                 ? "This message will be removed for both you and your chat partner."
                 : "This message will only be hidden from your chat view."}
