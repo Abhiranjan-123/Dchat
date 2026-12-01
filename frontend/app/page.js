@@ -415,13 +415,19 @@ export default function HomePage() {
       )}
 
       <header className="h-16 px-3 sm:px-6 bg-slate-900/80 backdrop-blur-xl border-b border-white/10 flex items-center justify-between gap-2 sm:gap-4 shrink-0 relative z-30">
-        <div className="flex items-center gap-2.5 shrink-0">
+        {/* Brand + Subtle Watermark right beside Dchat logo */}
+        <div className="flex items-center gap-2 shrink-0">
           <div className="p-2 bg-gradient-to-br from-violet-600 to-indigo-600 rounded-xl shadow-lg shadow-violet-600/20">
             <Palette className="w-5 h-5 text-white" />
           </div>
-          <span className="text-lg sm:text-xl font-bold tracking-tight bg-gradient-to-r from-white to-slate-300 bg-clip-text text-transparent hidden sm:inline">
-            Dchat
-          </span>
+          <div className="hidden sm:flex items-baseline gap-1.5">
+            <span className="text-lg sm:text-xl font-bold tracking-tight bg-gradient-to-r from-white to-slate-300 bg-clip-text text-transparent">
+              Dchat
+            </span>
+            <span className="text-[11px] font-normal tracking-wide text-slate-400/50 select-none pointer-events-none">
+              by Abhiranjan
+            </span>
+          </div>
         </div>
 
         <div ref={searchBoxRef} className="relative flex-1 max-w-md">
